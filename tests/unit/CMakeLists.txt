@@ -150,3 +150,8 @@ if(WIN32)
             TIMEOUT 60
     )
 endif()
+
+# Tests that came with fixes from the original SDK.
+target_sources(unit_tests PRIVATE
+    core/filesystem_test.cpp
+)
