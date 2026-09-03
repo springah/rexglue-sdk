@@ -154,4 +154,5 @@ endif()
 # Tests that came with fixes from the original SDK.
 target_sources(unit_tests PRIVATE
     core/filesystem_test.cpp
+    core/vfs_overwrite_test.cpp
 )
