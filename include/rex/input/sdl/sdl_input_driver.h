@@ -18,6 +18,7 @@
 #include <vector>
 
 #include <rex/input/input_driver.h>
+#include <rex/input/sdl/sdl_wheel.h>
 
 #include <SDL3/SDL.h>
 
@@ -43,6 +44,13 @@ class SDLInputDriver final : public InputDriver, public rex::ui::WindowListener 
   X_RESULT GetKeystroke(uint32_t user_index, uint32_t flags,
                         X_INPUT_KEYSTROKE* out_keystroke) override;
   void OnWindowAvailable(rex::ui::Window* window) override;
+
+  X_RESULT GetWheelState(uint32_t user_index, WheelState* out_state) override;
+  X_RESULT WheelFFReset(uint32_t user_index) override;
+  X_RESULT WheelFFSetEffects(uint32_t user_index, const FFEffect* effects, size_t count) override;
+  X_RESULT WheelFFOperate(uint32_t user_index, const FFOperation* operations,
+                          size_t count) override;
+  X_RESULT WheelFFSetGain(uint32_t user_index, uint32_t gain) override;
 
  private:
   struct ControllerState {
@@ -83,6 +91,8 @@ class SDLInputDriver final : public InputDriver, public rex::ui::WindowListener 
   inline uint64_t AnalogToKeyfield(const X_INPUT_GAMEPAD& gamepad) const;
   std::optional<size_t> GetControllerIndexFromInstanceID(SDL_JoystickID instance_id);
   ControllerState* GetControllerState(uint32_t user_index);
+  // `user_index` is the wheel's player and SDL is up (the window exists).
+  bool WheelReachable(uint32_t user_index) const;
   bool TestSDLVersion() const;
   void UpdateXCapabilities(ControllerState& state);
   void QueueControllerUpdate();
@@ -97,6 +107,14 @@ class SDLInputDriver final : public InputDriver, public rex::ui::WindowListener 
   std::mutex event_queue_mutex_;
   std::vector<SDL_Event> pending_events_;
   std::array<KeystrokeState, HID_SDL_USER_COUNT> keystroke_states_;
+
+  // A steering wheel, when there is one: player 1's, beside (not in) the
+  // gamepad slots. Guarded by controllers_mutex_.
+  SDLWheel wheel_;
+  // What GetState last reported for the wheel's buttons, and the packet number
+  // of a player 1 who has a wheel and no gamepad.
+  uint16_t wheel_buttons_reported_ = 0;
+  uint32_t wheel_packet_number_ = 1;
 };
 
 }  // namespace rex::input::sdl

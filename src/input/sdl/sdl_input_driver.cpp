@@ -137,6 +137,10 @@ void SDLInputDriver::OnClosing(rex::ui::UIEvent&) {
         controllers_.at(i) = {};
       }
     }
+    {
+      std::lock_guard<std::mutex> guard(controllers_mutex_);
+      wheel_.Shutdown();  // stops any force still playing
+    }
     if (SDL_Gamepad_initialized_) {
       SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
       SDL_Gamepad_initialized_ = false;
@@ -172,7 +176,19 @@ X_RESULT SDLInputDriver::GetCapabilities(uint32_t user_index, uint32_t flags,
 
   auto controller = GetControllerState(user_index);
   if (!controller) {
-    return X_ERROR_DEVICE_NOT_CONNECTED;
+    if (user_index != kWheelUserIndex || !wheel_.has_device()) {
+      return X_ERROR_DEVICE_NOT_CONNECTED;
+    }
+    // Player 1 holds a steering wheel and no gamepad: the wheel is the "pad".
+    // (The input system turns the SubType into a wheel's for every driver.)
+    std::memset(out_caps, 0, sizeof(*out_caps));
+    out_caps->type = 0x01;      // XINPUT_DEVTYPE_GAMEPAD
+    out_caps->sub_type = 0x02;  // XINPUT_DEVSUBTYPE_WHEEL
+    out_caps->gamepad.buttons = 0xF3FF;
+    out_caps->gamepad.left_trigger = 0xFF;
+    out_caps->gamepad.right_trigger = 0xFF;
+    out_caps->gamepad.thumb_lx = static_cast<int16_t>(0xFFFFu);
+    return X_ERROR_SUCCESS;
   }
 
   // Unfortunately drivers can't present all information immediately (e.g.
@@ -182,6 +198,60 @@ X_RESULT SDLInputDriver::GetCapabilities(uint32_t user_index, uint32_t flags,
   std::memcpy(out_caps, &controller->caps, sizeof(*out_caps));
 
   return X_ERROR_SUCCESS;
+}
+
+X_RESULT SDLInputDriver::GetWheelState(uint32_t user_index, WheelState* out_state) {
+  if (user_index != kWheelUserIndex) {
+    return X_ERROR_DEVICE_NOT_CONNECTED;
+  }
+  // Before the window exists (and after it closed) there is no SDL to ask.
+  if (!sdl_events_initialized_ || !SDL_Gamepad_initialized_ || !attached_window_) {
+    return X_ERROR_DEVICE_NOT_CONNECTED;
+  }
+  QueueControllerUpdate();
+  auto guard = DrainAndLock();
+  return wheel_.GetState(out_state) ? X_ERROR_SUCCESS : X_ERROR_DEVICE_NOT_CONNECTED;
+}
+
+// Force feedback for the wheel. Each answers "not connected" when there is no
+// wheel with force feedback, so the caller can tell the title "not supported".
+bool SDLInputDriver::WheelReachable(uint32_t user_index) const {
+  return user_index == kWheelUserIndex && sdl_events_initialized_ && SDL_Gamepad_initialized_ &&
+         attached_window_;
+}
+
+X_RESULT SDLInputDriver::WheelFFReset(uint32_t user_index) {
+  if (!WheelReachable(user_index)) {
+    return X_ERROR_DEVICE_NOT_CONNECTED;
+  }
+  auto guard = DrainAndLock();
+  return wheel_.FFReset() ? X_ERROR_SUCCESS : X_ERROR_DEVICE_NOT_CONNECTED;
+}
+
+X_RESULT SDLInputDriver::WheelFFSetEffects(uint32_t user_index, const FFEffect* effects,
+                                           size_t count) {
+  if (!WheelReachable(user_index)) {
+    return X_ERROR_DEVICE_NOT_CONNECTED;
+  }
+  auto guard = DrainAndLock();
+  return wheel_.FFSetEffects(effects, count) ? X_ERROR_SUCCESS : X_ERROR_DEVICE_NOT_CONNECTED;
+}
+
+X_RESULT SDLInputDriver::WheelFFOperate(uint32_t user_index, const FFOperation* operations,
+                                        size_t count) {
+  if (!WheelReachable(user_index)) {
+    return X_ERROR_DEVICE_NOT_CONNECTED;
+  }
+  auto guard = DrainAndLock();
+  return wheel_.FFOperate(operations, count) ? X_ERROR_SUCCESS : X_ERROR_DEVICE_NOT_CONNECTED;
+}
+
+X_RESULT SDLInputDriver::WheelFFSetGain(uint32_t user_index, uint32_t gain) {
+  if (!WheelReachable(user_index)) {
+    return X_ERROR_DEVICE_NOT_CONNECTED;
+  }
+  auto guard = DrainAndLock();
+  return wheel_.FFSetGain(gain) ? X_ERROR_SUCCESS : X_ERROR_DEVICE_NOT_CONNECTED;
 }
 
 X_RESULT SDLInputDriver::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
@@ -205,14 +275,35 @@ X_RESULT SDLInputDriver::GetState(uint32_t user_index, X_INPUT_STATE* out_state)
   auto guard = DrainAndLock();
 
   auto controller = GetControllerState(user_index);
-  if (!controller) {
+  // A steering wheel's buttons (and its d-pad) are player 1's, beside whatever
+  // gamepad that player also holds. Its axes are not: a title reads those
+  // through GetWheelState.
+  const bool wheel = user_index == kWheelUserIndex && wheel_.has_device();
+  if (!controller && !wheel) {
     return X_ERROR_DEVICE_NOT_CONNECTED;
+  }
+  const uint16_t wheel_buttons = (wheel && is_active) ? wheel_.Buttons() : uint16_t(0);
+  const bool wheel_changed = wheel && wheel_buttons != wheel_buttons_reported_;
+  if (wheel) {
+    wheel_buttons_reported_ = wheel_buttons;
+  }
+  if (!controller) {
+    if (wheel_changed) {
+      ++wheel_packet_number_;
+    }
+    if (out_state) {
+      std::memset(out_state, 0, sizeof(*out_state));
+      out_state->packet_number = wheel_packet_number_;
+      out_state->gamepad.buttons = wheel_buttons;
+    }
+    return X_ERROR_SUCCESS;
   }
 
   // Make sure packet_number is only incremented by 1, even if there have been
   // multiple updates between GetState calls. Also track `is_active` to
   // increment the packet number if it changed.
-  if ((is_active != controller->is_active) || (is_active && controller->state_changed)) {
+  if ((is_active != controller->is_active) || (is_active && controller->state_changed) ||
+      wheel_changed) {
     controller->state.packet_number++;
     controller->is_active = is_active;
     controller->state_changed = false;
@@ -222,6 +313,10 @@ X_RESULT SDLInputDriver::GetState(uint32_t user_index, X_INPUT_STATE* out_state)
     // Simulate an "untouched" controller. When we become active again the
     // pressed buttons aren't lost and will be visible again.
     std::memset(&out_state->gamepad, 0, sizeof(out_state->gamepad));
+  }
+  if (wheel_buttons) {
+    out_state->gamepad.buttons =
+        static_cast<uint16_t>(static_cast<uint16_t>(out_state->gamepad.buttons) | wheel_buttons);
   }
   return X_ERROR_SUCCESS;
 }
@@ -452,6 +547,23 @@ std::unique_lock<std::mutex> SDLInputDriver::DrainAndLock() {
 
 void SDLInputDriver::ProcessEventLocked(const SDL_Event& event) {
   switch (event.type) {
+    case SDL_EVENT_JOYSTICK_ADDED:
+      // A steering wheel is taken here, as a joystick: many have no gamepad
+      // mapping and never raise SDL_EVENT_GAMEPAD_ADDED.
+      if (wheel_.OnJoystickAdded(event.jdevice.which)) {
+        // If its gamepad event came first it sits in a gamepad slot: free it.
+        if (auto idx = GetControllerIndexFromInstanceID(event.jdevice.which)) {
+          SDL_CloseGamepad(controllers_.at(*idx).sdl);
+          controllers_.at(*idx) = {};
+          keystroke_states_.at(*idx) = {};
+        }
+      }
+      break;
+    case SDL_EVENT_JOYSTICK_REMOVED:
+      if (wheel_.OnJoystickRemoved(event.jdevice.which)) {
+        wheel_buttons_reported_ = 0;
+      }
+      break;
     case SDL_EVENT_GAMEPAD_ADDED:
       OnControllerDeviceAddedLocked(event);
       break;
@@ -471,6 +583,11 @@ void SDLInputDriver::ProcessEventLocked(const SDL_Event& event) {
 }
 
 void SDLInputDriver::OnControllerDeviceAddedLocked(const SDL_Event& event) {
+  // A steering wheel with a gamepad mapping is the wheel, not a gamepad in a
+  // slot of its own (whichever of its two "added" events came first).
+  if (wheel_.OnJoystickAdded(event.gdevice.which) || wheel_.Owns(event.gdevice.which)) {
+    return;
+  }
   // Open the controller.
   const auto controller = SDL_OpenGamepad(event.cdevice.which);
   if (!controller) {
@@ -523,6 +640,9 @@ void SDLInputDriver::OnControllerDeviceAddedLocked(const SDL_Event& event) {
 }
 
 void SDLInputDriver::OnControllerDeviceRemovedLocked(const SDL_Event& event) {
+  if (wheel_.Owns(event.gdevice.which)) {
+    return;  // the wheel: its joystick "removed" event closes it
+  }
   // Find the disconnected gamecontroller and close it.
   auto idx = GetControllerIndexFromInstanceID(event.cdevice.which);
   if (idx) {
@@ -538,7 +658,11 @@ void SDLInputDriver::OnControllerDeviceRemovedLocked(const SDL_Event& event) {
 
 void SDLInputDriver::OnControllerDeviceAxisMotionLocked(const SDL_Event& event) {
   auto idx = GetControllerIndexFromInstanceID(event.gaxis.which);
-  assert(idx);
+  if (!idx) {
+    // Not in a slot: the steering wheel's own gamepad handle, which is polled.
+    assert(wheel_.Owns(event.gaxis.which));
+    return;
+  }
   auto& pad = controllers_.at(*idx).state.gamepad;
   switch (event.gaxis.axis) {
     case SDL_GAMEPAD_AXIS_LEFTX:
@@ -603,7 +727,11 @@ void SDLInputDriver::OnControllerDeviceButtonChangedLocked(const SDL_Event& even
   static_assert(SDL_GAMEPAD_BUTTON_DPAD_RIGHT == 14);
 
   auto idx = GetControllerIndexFromInstanceID(event.gdevice.which);
-  assert(idx);
+  if (!idx) {
+    // Not in a slot: the steering wheel's own gamepad handle, which is polled.
+    assert(wheel_.Owns(event.gdevice.which));
+    return;
+  }
   auto& controller = controllers_.at(*idx);
 
   uint16_t xbuttons = controller.state.gamepad.buttons;

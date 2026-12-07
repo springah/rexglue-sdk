@@ -68,6 +68,15 @@ X_RESULT InputSystem::GetCapabilities(uint32_t user_index, uint32_t flags,
       any_connected = true;
     }
     if (result == X_ERROR_SUCCESS) {
+      // A user who holds a steering wheel is a wheel to the title, whichever
+      // driver answered for the gamepad side (rex/input/wheel.h).
+      WheelState wheel;
+      if (out_caps && GetWheelState(user_index, &wheel) == X_ERROR_SUCCESS) {
+        out_caps->sub_type = 0x02;  // XINPUT_DEVSUBTYPE_WHEEL
+        if (wheel.force_feedback) {
+          out_caps->flags = static_cast<uint16_t>(out_caps->flags) | X_INPUT_CAPS_FFB_SUPPORTED;
+        }
+      }
       return result;
     }
   }
@@ -157,6 +166,53 @@ X_RESULT InputSystem::GetKeystroke(uint32_t user_index, uint32_t flags,
     }
   }
   return any_connected ? X_ERROR_EMPTY : X_ERROR_DEVICE_NOT_CONNECTED;
+}
+
+X_RESULT InputSystem::GetWheelState(uint32_t user_index, WheelState* out_state) {
+  for (auto& driver : drivers_) {
+    if (driver->GetWheelState(user_index, out_state) == X_ERROR_SUCCESS) {
+      return X_ERROR_SUCCESS;
+    }
+  }
+  return X_ERROR_DEVICE_NOT_CONNECTED;
+}
+
+X_RESULT InputSystem::WheelFFReset(uint32_t user_index) {
+  for (auto& driver : drivers_) {
+    if (driver->WheelFFReset(user_index) == X_ERROR_SUCCESS) {
+      return X_ERROR_SUCCESS;
+    }
+  }
+  return X_ERROR_DEVICE_NOT_CONNECTED;
+}
+
+X_RESULT InputSystem::WheelFFSetEffects(uint32_t user_index, const FFEffect* effects,
+                                        size_t count) {
+  for (auto& driver : drivers_) {
+    if (driver->WheelFFSetEffects(user_index, effects, count) == X_ERROR_SUCCESS) {
+      return X_ERROR_SUCCESS;
+    }
+  }
+  return X_ERROR_DEVICE_NOT_CONNECTED;
+}
+
+X_RESULT InputSystem::WheelFFOperate(uint32_t user_index, const FFOperation* operations,
+                                     size_t count) {
+  for (auto& driver : drivers_) {
+    if (driver->WheelFFOperate(user_index, operations, count) == X_ERROR_SUCCESS) {
+      return X_ERROR_SUCCESS;
+    }
+  }
+  return X_ERROR_DEVICE_NOT_CONNECTED;
+}
+
+X_RESULT InputSystem::WheelFFSetGain(uint32_t user_index, uint32_t gain) {
+  for (auto& driver : drivers_) {
+    if (driver->WheelFFSetGain(user_index, gain) == X_ERROR_SUCCESS) {
+      return X_ERROR_SUCCESS;
+    }
+  }
+  return X_ERROR_DEVICE_NOT_CONNECTED;
 }
 
 std::unique_ptr<InputSystem> CreateDefaultInputSystem(bool tool_mode) {

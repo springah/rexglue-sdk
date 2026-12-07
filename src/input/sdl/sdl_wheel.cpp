@@ -1,0 +1,888 @@
+/**
+ * @file        input/sdl/sdl_wheel.cpp
+ * @brief       A steering wheel found through SDL, for the SDL input driver
+ *
+ * @license     BSD 3-Clause License
+ *              See LICENSE file in the project root for full license text.
+ */
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdlib>
+#include <string_view>
+#include <utility>
+
+#include <fmt/format.h>
+
+#include <rex/cvar.h>
+#include <rex/input/input.h>
+#include <rex/input/sdl/sdl_wheel.h>
+#include <rex/logging.h>
+
+REXCVAR_DEFINE_BOOL(wheel, true, "Input",
+                    "Steering wheel: a wheel SDL finds is given to player 1 and reported to the "
+                    "game as an Xbox 360 wheel. Off = it is left alone (read at start-up)");
+REXCVAR_DEFINE_STRING(wheel_device, "", "Input",
+                      "Part of a joystick's name: use that device as the wheel even when SDL "
+                      "does not list it as one. Empty = only devices SDL knows to be wheels");
+REXCVAR_DEFINE_STRING(wheel_steering_axis, "auto", "Input",
+                      "Wheel: joystick axis that steers. auto, or an axis number as the log "
+                      "lists them; add - when it runs backwards (0-)");
+REXCVAR_DEFINE_STRING(wheel_accelerator_axis, "auto", "Input",
+                      "Wheel: joystick axis of the accelerator. auto, or an axis number; add + "
+                      "when the value rises as the pedal goes down, - when it falls");
+REXCVAR_DEFINE_STRING(wheel_brake_axis, "auto", "Input",
+                      "Wheel: joystick axis of the brake. auto, or an axis number; add + when "
+                      "the value rises as the pedal goes down, - when it falls");
+REXCVAR_DEFINE_STRING(wheel_buttons, "auto", "Input",
+                      "Wheel: which joystick button is which, as name:number pairs. Names: a b x "
+                      "y start back lb rb ls rs up down left right shift_up shift_down gear1..gear6");
+REXCVAR_DEFINE_INT32(wheel_rotation, 270, "Input",
+                     "Wheel: degrees of rotation, lock to lock, that the wheel is set to in its "
+                     "own software. The game turns that into its own steering lock")
+    .range(90, 1440);
+REXCVAR_DEFINE_BOOL(wheel_log, false, "Input",
+                    "Wheel: log the raw axes and buttons as they change (to find the numbers for "
+                    "the settings above)");
+REXCVAR_DEFINE_BOOL(wheel_force_feedback, true, "Input",
+                    "Wheel: force feedback. Off = the wheel is reported without it (read when the "
+                    "wheel is found); switched off while playing, the forces go quiet");
+REXCVAR_DEFINE_INT32(wheel_force_feedback_strength, 100, "Input",
+                     "Wheel: force feedback strength in percent of what the game asks for")
+    .range(0, 400);
+REXCVAR_DEFINE_BOOL(wheel_force_feedback_reverse, false, "Input",
+                    "Wheel: turn the sideways push of a collision around (for a wheel that pushes "
+                    "toward the wall instead of away from it)");
+REXCVAR_DEFINE_BOOL(wheel_dry_run, false, "Input",
+                    "Wheel test switch: report a wheel on player 1 with no device behind it")
+    .debug_only();
+
+namespace rex::input::sdl {
+
+namespace {
+
+// Order of SDLWheel::ButtonMap::button.
+enum ButtonSlot : size_t {
+  kSlotA, kSlotB, kSlotX, kSlotY, kSlotStart, kSlotBack, kSlotLB, kSlotRB, kSlotLS, kSlotRS,
+  kSlotUp, kSlotDown, kSlotLeft, kSlotRight, kSlotShiftUp, kSlotShiftDown,
+  kSlotGear1, kSlotGear2, kSlotGear3, kSlotGear4, kSlotGear5, kSlotGear6,
+  kSlotCount,
+};
+constexpr std::array<std::string_view, kSlotCount> kButtonNames = {
+    "a", "b", "x", "y", "start", "back", "lb", "rb", "ls", "rs",
+    "up", "down", "left", "right", "shift_up", "shift_down",
+    "gear1", "gear2", "gear3", "gear4", "gear5", "gear6",
+};
+// XInput bit of the first fourteen slots.
+constexpr std::array<uint16_t, 14> kSlotXButton = {
+    X_INPUT_GAMEPAD_A, X_INPUT_GAMEPAD_B, X_INPUT_GAMEPAD_X, X_INPUT_GAMEPAD_Y,
+    X_INPUT_GAMEPAD_START, X_INPUT_GAMEPAD_BACK, X_INPUT_GAMEPAD_LEFT_SHOULDER,
+    X_INPUT_GAMEPAD_RIGHT_SHOULDER, X_INPUT_GAMEPAD_LEFT_THUMB, X_INPUT_GAMEPAD_RIGHT_THUMB,
+    X_INPUT_GAMEPAD_DPAD_UP, X_INPUT_GAMEPAD_DPAD_DOWN, X_INPUT_GAMEPAD_DPAD_LEFT,
+    X_INPUT_GAMEPAD_DPAD_RIGHT,
+};
+
+// wheel_buttons = auto on a device SDL has no gamepad mapping for. This is the
+// button order of the Logitech G29 / G920 family through DirectInput (face
+// buttons 0..3, right paddle 4, left paddle 5); the d-pad comes from hat 0.
+// No H-pattern gears: a shifter is opt-in, its button numbers differ by device.
+constexpr std::string_view kDefaultRawButtons = "a:0 b:1 x:2 y:3 shift_up:4 shift_down:5 back:8 start:9";
+
+std::string Lower(std::string_view text) {
+  std::string out(text);
+  for (char& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  return out;
+}
+
+std::string_view Trim(std::string_view text) {
+  while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front()))) text.remove_prefix(1);
+  while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back()))) text.remove_suffix(1);
+  return text;
+}
+
+// "12" -> 12; anything else -> -1.
+int ParseNumber(std::string_view text) {
+  text = Trim(text);
+  if (text.empty() || text.size() > 3) return -1;
+  int value = 0;
+  for (char c : text) {
+    if (c < '0' || c > '9') return -1;
+    value = value * 10 + (c - '0');
+  }
+  return value;
+}
+
+}  // namespace
+
+SDLWheel::~SDLWheel() {
+  Close();
+}
+
+bool SDLWheel::present() const {
+  if (!REXCVAR_GET(wheel)) return false;
+  return joystick_ != nullptr || REXCVAR_GET(wheel_dry_run);
+}
+
+bool SDLWheel::has_device() const {
+  return REXCVAR_GET(wheel) && joystick_ != nullptr;
+}
+
+bool SDLWheel::has_force_feedback() const {
+  if (!present()) return false;
+  if (joystick_) return haptic_ != nullptr;
+  // The dry run says yes so a title issues its force-feedback calls.
+  return REXCVAR_GET(wheel_force_feedback);
+}
+
+bool SDLWheel::OnJoystickAdded(SDL_JoystickID id) {
+  if (!REXCVAR_GET(wheel) || joystick_ != nullptr) {
+    return false;
+  }
+  const char* raw_name = SDL_GetJoystickNameForID(id);
+  const std::string name = raw_name ? raw_name : "";
+  bool wanted = SDL_GetJoystickTypeForID(id) == SDL_JOYSTICK_TYPE_WHEEL;
+  const char* why = "SDL lists it as a wheel";
+  if (!wanted) {
+    const std::string pick = Lower(Trim(REXCVAR_GET(wheel_device)));
+    if (!pick.empty() && Lower(name).find(pick) != std::string::npos) {
+      wanted = true;
+      why = "named by wheel_device";
+    }
+  }
+  if (!wanted) {
+    // The name to put in wheel_device, for a wheel SDL does not know as one.
+    if (REXCVAR_GET(wheel_log)) {
+      REXLOG_WARN("wheel: SDL found \"{}\", which it does not list as a wheel (wheel_device = part "
+                  "of that name makes it the wheel)",
+                  name);
+    }
+    return false;
+  }
+
+  SDL_Joystick* joystick = SDL_OpenJoystick(id);
+  if (!joystick) {
+    REXLOG_WARN("wheel: could not open \"{}\": {}", name, SDL_GetError());
+    return false;
+  }
+  joystick_ = joystick;
+  instance_id_ = id;
+  name_ = name;
+  num_axes_ = SDL_GetNumJoystickAxes(joystick);
+  num_buttons_ = SDL_GetNumJoystickButtons(joystick);
+  num_hats_ = SDL_GetNumJoystickHats(joystick);
+  // With a gamepad mapping SDL already knows which axis steers and which are
+  // the pedals (an XInput wheel: left stick X and the two triggers).
+  gamepad_ = SDL_IsGamepad(id) ? SDL_OpenGamepad(id) : nullptr;
+  config_parsed_ = false;
+
+  REXLOG_WARN(
+      "wheel: \"{}\" (vendor {:04X}, product {:04X}) is player 1's steering wheel ({}): {} axes, "
+      "{} buttons, {} hats, {}",
+      name_, SDL_GetJoystickVendor(joystick), SDL_GetJoystickProduct(joystick), why, num_axes_,
+      num_buttons_, num_hats_,
+      gamepad_ ? "read through SDL's gamepad mapping" : "read as a plain joystick");
+  OpenHaptic();
+  return true;
+}
+
+bool SDLWheel::OnJoystickRemoved(SDL_JoystickID id) {
+  if (!Owns(id)) {
+    return false;
+  }
+  REXLOG_WARN("wheel: \"{}\" was unplugged", name_);
+  Close();
+  return true;
+}
+
+void SDLWheel::Close() {
+  CloseHaptic();  // before the joystick it was opened from
+  if (gamepad_) {
+    SDL_CloseGamepad(gamepad_);
+    gamepad_ = nullptr;
+  }
+  if (joystick_) {
+    SDL_CloseJoystick(joystick_);
+    joystick_ = nullptr;
+  }
+  instance_id_ = 0;
+  num_axes_ = num_buttons_ = num_hats_ = 0;
+}
+
+void SDLWheel::Shutdown() {
+  Close();
+  if (haptic_subsystem_) {
+    SDL_QuitSubSystem(SDL_INIT_HAPTIC);
+    haptic_subsystem_ = false;
+  }
+}
+
+// The settings are plain text a player edits; they are parsed again whenever
+// the text changes, so a change in the settings overlay takes effect at once.
+void SDLWheel::RefreshConfig() {
+  const std::string& steering = REXCVAR_GET(wheel_steering_axis);
+  const std::string& accelerator = REXCVAR_GET(wheel_accelerator_axis);
+  const std::string& brake = REXCVAR_GET(wheel_brake_axis);
+  const std::string& buttons = REXCVAR_GET(wheel_buttons);
+  if (config_parsed_ && steering == steering_text_ && accelerator == accelerator_text_ &&
+      brake == brake_text_ && buttons == buttons_text_) {
+    return;
+  }
+  steering_text_ = steering;
+  accelerator_text_ = accelerator;
+  brake_text_ = brake;
+  buttons_text_ = buttons;
+  config_parsed_ = true;
+
+  const auto parse_axis = [this](const char* setting, const std::string& text) {
+    AxisSpec spec;
+    std::string value = Lower(Trim(text));
+    if (value.empty() || value == "auto") {
+      return spec;
+    }
+    if (value.back() == '-' || value.back() == '+') {
+      spec.direction = value.back() == '-' ? -1 : 1;
+      value.pop_back();
+    }
+    const int index = ParseNumber(value);
+    if (index < 0 || index >= num_axes_) {
+      REXLOG_WARN("wheel: {} = {} is not one of this wheel's {} axes (0..{}); using auto", setting,
+                  text, num_axes_, num_axes_ - 1);
+      return AxisSpec{};
+    }
+    spec.automatic = false;
+    spec.index = index;
+    return spec;
+  };
+  steering_spec_ = parse_axis("wheel_steering_axis", steering);
+  accelerator_spec_ = parse_axis("wheel_accelerator_axis", accelerator);
+  brake_spec_ = parse_axis("wheel_brake_axis", brake);
+
+  const std::string wanted = Lower(Trim(buttons));
+  buttons_automatic_ = wanted.empty() || wanted == "auto";
+  button_map_ = ButtonMap{};
+  std::string_view rest = buttons_automatic_ ? kDefaultRawButtons : std::string_view(wanted);
+  while (!rest.empty()) {
+    const size_t end = rest.find_first_of(" ,;\t");
+    const std::string_view pair = rest.substr(0, end);
+    rest = end == std::string_view::npos ? std::string_view{} : rest.substr(end + 1);
+    if (pair.empty()) continue;
+    const size_t sep = pair.find_first_of(":=");
+    const std::string_view key = sep == std::string_view::npos ? pair : pair.substr(0, sep);
+    const int number = sep == std::string_view::npos ? -1 : ParseNumber(pair.substr(sep + 1));
+    const auto slot = std::find(kButtonNames.begin(), kButtonNames.end(), key);
+    if (slot == kButtonNames.end() || number < 0) {
+      REXLOG_WARN("wheel: wheel_buttons entry \"{}\" is not name:number with a known name", pair);
+      continue;
+    }
+    button_map_.button[static_cast<size_t>(slot - kButtonNames.begin())] = number;
+  }
+  has_h_shifter_ = false;
+  for (size_t slot = kSlotGear1; slot <= kSlotGear6; ++slot) {
+    has_h_shifter_ = has_h_shifter_ || button_map_.button[slot] >= 0;
+  }
+}
+
+float SDLWheel::ReadSteering() const {
+  int value = 0;
+  if (steering_spec_.automatic && gamepad_) {
+    value = SDL_GetGamepadAxis(gamepad_, SDL_GAMEPAD_AXIS_LEFTX);
+  } else {
+    const int index = steering_spec_.automatic ? 0 : steering_spec_.index;
+    if (index < num_axes_) value = SDL_GetJoystickAxis(joystick_, index);
+  }
+  float steering = std::clamp(static_cast<float>(value) / 32767.0f, -1.0f, 1.0f);
+  return steering_spec_.direction < 0 ? -steering : steering;
+}
+
+// A pedal as 0 (released) .. 1. Through a gamepad mapping it is a trigger,
+// 0..32767. As a plain joystick axis it runs the whole -32768..32767 and most
+// wheels rest at the TOP of that range, some at the bottom: unless the setting
+// says which, the value the axis first reported decides (a pedal is released
+// when the game starts), and until it has reported anything the pedal reads 0.
+float SDLWheel::ReadPedal(const AxisSpec& spec, int default_index,
+                          SDL_GamepadAxis mapped_axis) const {
+  if (spec.automatic && gamepad_) {
+    return std::clamp(static_cast<float>(SDL_GetGamepadAxis(gamepad_, mapped_axis)) / 32767.0f,
+                      0.0f, 1.0f);
+  }
+  const int index = spec.automatic ? default_index : spec.index;
+  if (index < 0 || index >= num_axes_) {
+    return 0.0f;
+  }
+  int direction = spec.direction;
+  if (direction == 0) {
+    Sint16 first = 0;
+    if (!SDL_GetJoystickAxisInitialState(joystick_, index, &first)) {
+      return 0.0f;
+    }
+    direction = first < -16384 ? 1 : -1;
+  }
+  const float value = static_cast<float>(SDL_GetJoystickAxis(joystick_, index));
+  const float pressed = direction > 0 ? (value + 32768.0f) / 65535.0f : (32767.0f - value) / 65535.0f;
+  return std::clamp(pressed, 0.0f, 1.0f);
+}
+
+bool SDLWheel::RawButton(int number) const {
+  return number >= 0 && number < num_buttons_ && SDL_GetJoystickButton(joystick_, number);
+}
+
+SDLWheel::Inputs SDLWheel::ReadInputs() const {
+  Inputs inputs;
+  if (buttons_automatic_ && gamepad_) {
+    static constexpr std::array<std::pair<SDL_GamepadButton, uint16_t>, 14> kMapped = {{
+        {SDL_GAMEPAD_BUTTON_SOUTH, X_INPUT_GAMEPAD_A},
+        {SDL_GAMEPAD_BUTTON_EAST, X_INPUT_GAMEPAD_B},
+        {SDL_GAMEPAD_BUTTON_WEST, X_INPUT_GAMEPAD_X},
+        {SDL_GAMEPAD_BUTTON_NORTH, X_INPUT_GAMEPAD_Y},
+        {SDL_GAMEPAD_BUTTON_START, X_INPUT_GAMEPAD_START},
+        {SDL_GAMEPAD_BUTTON_BACK, X_INPUT_GAMEPAD_BACK},
+        {SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, X_INPUT_GAMEPAD_LEFT_SHOULDER},
+        {SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, X_INPUT_GAMEPAD_RIGHT_SHOULDER},
+        {SDL_GAMEPAD_BUTTON_LEFT_STICK, X_INPUT_GAMEPAD_LEFT_THUMB},
+        {SDL_GAMEPAD_BUTTON_RIGHT_STICK, X_INPUT_GAMEPAD_RIGHT_THUMB},
+        {SDL_GAMEPAD_BUTTON_DPAD_UP, X_INPUT_GAMEPAD_DPAD_UP},
+        {SDL_GAMEPAD_BUTTON_DPAD_DOWN, X_INPUT_GAMEPAD_DPAD_DOWN},
+        {SDL_GAMEPAD_BUTTON_DPAD_LEFT, X_INPUT_GAMEPAD_DPAD_LEFT},
+        {SDL_GAMEPAD_BUTTON_DPAD_RIGHT, X_INPUT_GAMEPAD_DPAD_RIGHT},
+    }};
+    for (const auto& [sdl_button, xbutton] : kMapped) {
+      if (SDL_GetGamepadButton(gamepad_, sdl_button)) inputs.xbuttons |= xbutton;
+    }
+    // The paddles of an Xbox wheel are its two shoulder buttons.
+    inputs.shift_up = (inputs.xbuttons & X_INPUT_GAMEPAD_RIGHT_SHOULDER) != 0;
+    inputs.shift_down = (inputs.xbuttons & X_INPUT_GAMEPAD_LEFT_SHOULDER) != 0;
+    return inputs;
+  }
+
+  for (size_t slot = 0; slot < kSlotXButton.size(); ++slot) {
+    if (RawButton(button_map_.button[slot])) inputs.xbuttons |= kSlotXButton[slot];
+  }
+  if (num_hats_ > 0) {
+    const Uint8 hat = SDL_GetJoystickHat(joystick_, 0);
+    if (hat & SDL_HAT_UP) inputs.xbuttons |= X_INPUT_GAMEPAD_DPAD_UP;
+    if (hat & SDL_HAT_DOWN) inputs.xbuttons |= X_INPUT_GAMEPAD_DPAD_DOWN;
+    if (hat & SDL_HAT_LEFT) inputs.xbuttons |= X_INPUT_GAMEPAD_DPAD_LEFT;
+    if (hat & SDL_HAT_RIGHT) inputs.xbuttons |= X_INPUT_GAMEPAD_DPAD_RIGHT;
+  }
+  inputs.shift_up = RawButton(button_map_.button[kSlotShiftUp]);
+  inputs.shift_down = RawButton(button_map_.button[kSlotShiftDown]);
+  for (size_t slot = kSlotGear1; slot <= kSlotGear6; ++slot) {
+    if (RawButton(button_map_.button[slot])) {
+      inputs.gear = static_cast<uint8_t>(slot - kSlotGear1 + 1);
+      break;
+    }
+  }
+  return inputs;
+}
+
+bool SDLWheel::GetState(WheelState* out) {
+  if (!present()) {
+    return false;
+  }
+  if (!out) {
+    return true;
+  }
+  FFTick();
+  *out = WheelState{};
+  out->rotation_degrees = static_cast<float>(std::clamp(REXCVAR_GET(wheel_rotation), 90, 1440));
+  out->force_feedback = has_force_feedback();
+  if (!joystick_) {
+    out->simulated = true;
+    return true;
+  }
+  RefreshConfig();
+  out->steering = ReadSteering();
+  out->accelerator = ReadPedal(accelerator_spec_, 1, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER);
+  out->brake = ReadPedal(brake_spec_, 2, SDL_GAMEPAD_AXIS_LEFT_TRIGGER);
+  const Inputs inputs = ReadInputs();
+  out->shift_up = inputs.shift_up;
+  out->shift_down = inputs.shift_down;
+  out->gear = inputs.gear;
+  out->has_h_shifter = has_h_shifter_ && !(buttons_automatic_ && gamepad_);
+  if (REXCVAR_GET(wheel_log)) {
+    LogInputs(*out, inputs);
+  }
+  return true;
+}
+
+uint16_t SDLWheel::Buttons() {
+  if (!has_device()) {
+    return 0;
+  }
+  RefreshConfig();
+  return ReadInputs().xbuttons;
+}
+
+// wheel_log: the raw numbers beside what they were turned into, on change and
+// at most four times a second.
+void SDLWheel::LogInputs(const WheelState& state, const Inputs& inputs) {
+  const uint64_t now = SDL_GetTicks();
+  if (now - last_log_ms_ < 250) {
+    return;
+  }
+  std::string line = "axes";
+  for (int axis = 0; axis < num_axes_; ++axis) {
+    // Rounded so a noisy potentiometer does not make every line "a change".
+    line += fmt::format(" {}:{}", axis, (SDL_GetJoystickAxis(joystick_, axis) / 256) * 256);
+  }
+  line += " buttons";
+  for (int button = 0; button < num_buttons_; ++button) {
+    if (SDL_GetJoystickButton(joystick_, button)) line += fmt::format(" {}", button);
+  }
+  if (num_hats_ > 0) line += fmt::format(" hat {}", SDL_GetJoystickHat(joystick_, 0));
+  line += fmt::format(" -> steering {:+.2f} accelerator {:.2f} brake {:.2f} shift {} gear {} pad buttons {:04X}",
+                      state.steering, state.accelerator, state.brake,
+                      state.shift_up ? "up" : state.shift_down ? "down" : "-", state.gear,
+                      inputs.xbuttons);
+  if (line == last_log_line_) {
+    return;
+  }
+  last_log_line_ = line;
+  last_log_ms_ = now;
+  REXLOG_WARN("wheel: {}", line);
+}
+
+// ── Force feedback ───────────────────────────────────────────────────────────
+// A title defines a handful of effects once (FFSetEffects), then starts and
+// stops them (FFOperate) and sets one overall gain (FFSetGain). Each effect
+// becomes one SDL haptic effect on the steering axis, of unlimited length, made
+// once and then run or stopped. A device without a gain control gets the gain
+// scaled into the effects instead.
+
+namespace {
+
+// The effect types of SDL this file can make.
+constexpr uint32_t kForceFeatures = SDL_HAPTIC_CONSTANT | SDL_HAPTIC_SPRING | SDL_HAPTIC_DAMPER |
+                                    SDL_HAPTIC_INERTIA | SDL_HAPTIC_FRICTION;
+constexpr uint32_t kMaxFFLogLines = 3000;
+
+const char* EffectTypeName(uint32_t type) {
+  switch (type) {
+    case kFFEffectConstant: return "constant force";
+    case kFFEffectSpring: return "spring";
+    case kFFEffectDamper: return "damper";
+    case kFFEffectInertia: return "inertia";
+    case kFFEffectFriction: return "friction";
+    default: return "unknown effect";
+  }
+}
+
+std::string FeatureList(uint32_t features) {
+  static constexpr std::pair<uint32_t, const char*> kNames[] = {
+      {SDL_HAPTIC_CONSTANT, "constant force"}, {SDL_HAPTIC_SPRING, "spring"},
+      {SDL_HAPTIC_DAMPER, "damper"},           {SDL_HAPTIC_INERTIA, "inertia"},
+      {SDL_HAPTIC_FRICTION, "friction"},       {SDL_HAPTIC_GAIN, "gain"},
+      {SDL_HAPTIC_AUTOCENTER, "autocenter"},
+  };
+  std::string out;
+  for (const auto& [bit, name] : kNames) {
+    if (features & bit) {
+      if (!out.empty()) out += ", ";
+      out += name;
+    }
+  }
+  return out.empty() ? "none" : out;
+}
+
+// -1..1 as SDL's signed 16-bit level.
+Sint16 Level16(float unit) {
+  return static_cast<Sint16>(std::lround(std::clamp(unit, -1.0f, 1.0f) * 32767.0f));
+}
+
+// 0..1 as SDL's unsigned 16-bit saturation.
+Uint16 Saturation16(float unit) {
+  return static_cast<Uint16>(std::lround(std::clamp(unit, 0.0f, 1.0f) * 65535.0f));
+}
+
+}  // namespace
+
+bool SDLWheel::FFSay(bool always) {
+  if (!always && !REXCVAR_GET(wheel_log) && joystick_ != nullptr) {
+    return false;
+  }
+  if (ff_log_lines_ >= kMaxFFLogLines) {
+    return false;
+  }
+  if (++ff_log_lines_ == kMaxFFLogLines) {
+    REXLOG_WARN("wheel: force feedback: {} lines logged, saying no more", kMaxFFLogLines);
+    return false;
+  }
+  return true;
+}
+
+void SDLWheel::OpenHaptic() {
+  if (!joystick_ || haptic_) {
+    return;
+  }
+  if (!REXCVAR_GET(wheel_force_feedback)) {
+    REXLOG_WARN("wheel: force feedback is switched off in the settings");
+    return;
+  }
+  // SDL's haptic subsystem is started for a wheel only: a player with a gamepad
+  // never loads it. Its start-up walks SDL's joystick list, so it runs with
+  // that list locked.
+  if (!haptic_subsystem_) {
+    SDL_LockJoysticks();
+    const bool started = SDL_InitSubSystem(SDL_INIT_HAPTIC);
+    SDL_UnlockJoysticks();
+    if (!started) {
+      REXLOG_WARN("wheel: no force feedback: SDL's haptic subsystem did not start: {}",
+                  SDL_GetError());
+      return;
+    }
+    haptic_subsystem_ = true;
+  }
+  if (!SDL_IsJoystickHaptic(joystick_)) {
+    REXLOG_WARN("wheel: no force feedback: \"{}\" offers none that SDL can drive (steering and "
+                "pedals work without it)",
+                name_);
+    return;
+  }
+  SDL_Haptic* haptic = SDL_OpenHapticFromJoystick(joystick_);
+  if (!haptic) {
+    REXLOG_WARN("wheel: no force feedback: could not open it on \"{}\": {}", name_, SDL_GetError());
+    return;
+  }
+  const uint32_t features = SDL_GetHapticFeatures(haptic);
+  if (!(features & kForceFeatures)) {
+    REXLOG_WARN("wheel: no force feedback: \"{}\" has none of the effects a wheel game uses (it "
+                "offers: {})",
+                name_, FeatureList(features));
+    SDL_CloseHaptic(haptic);
+    return;
+  }
+  haptic_ = haptic;
+  haptic_features_ = features;
+  device_gain_percent_ = -1;
+  // The game supplies its own centring spring; the device's would add to it.
+  if (features & SDL_HAPTIC_AUTOCENTER) {
+    SDL_SetHapticAutocenter(haptic, 0);
+  }
+  REXLOG_WARN("wheel: force feedback on \"{}\": {} (room for {} effects)", name_,
+              FeatureList(features), SDL_GetMaxHapticEffects(haptic));
+  // A wheel plugged back in while the game runs: give it what the game last
+  // asked for.
+  for (Effect& effect : effects_) {
+    CreateOnDevice(effect);
+    if (effect.wanted) {
+      StartStop(effect, true);
+    }
+  }
+  applied_reverse_ = REXCVAR_GET(wheel_force_feedback_reverse);
+  ApplyGain();
+}
+
+void SDLWheel::CloseHaptic() {
+  if (haptic_) {
+    for (Effect& effect : effects_) {
+      if (effect.sdl_id >= 0) {
+        SDL_StopHapticEffect(haptic_, effect.sdl_id);
+        SDL_DestroyHapticEffect(haptic_, effect.sdl_id);
+      }
+    }
+    SDL_CloseHaptic(haptic_);
+    haptic_ = nullptr;
+  }
+  // The definitions stay (the title sends them once); nothing is on a device.
+  for (Effect& effect : effects_) {
+    effect.sdl_id = -1;
+    effect.running = false;
+  }
+  haptic_features_ = 0;
+  device_gain_percent_ = -1;
+}
+
+float SDLWheel::GainFraction() const {
+  if (!REXCVAR_GET(wheel_force_feedback)) {
+    return 0.0f;
+  }
+  const float title = static_cast<float>(std::min(gain_, kFFGainMax)) / static_cast<float>(kFFGainMax);
+  const float player = static_cast<float>(REXCVAR_GET(wheel_force_feedback_strength)) / 100.0f;
+  return std::clamp(title * player, 0.0f, 1.0f);
+}
+
+float SDLWheel::EffectScale() const {
+  return (haptic_ && !(haptic_features_ & SDL_HAPTIC_GAIN)) ? GainFraction() : 1.0f;
+}
+
+bool SDLWheel::Translate(const FFEffect& def, float scale, SDL_HapticEffect* out,
+                         std::string* what) const {
+  // With no device (the dry run) every effect type counts as there.
+  const uint32_t features = haptic_ ? haptic_features_ : ~uint32_t(0);
+  SDL_HapticEffect effect;
+  SDL_zero(effect);
+
+  if (def.type == kFFEffectConstant) {
+    // A sideways push. On the steering axis SDL's positive level is taken here
+    // as a push to the left; the title's "reversed" flag is the other side.
+    // No wheel has confirmed which is which: wheel_force_feedback_reverse swaps.
+    float level = std::clamp(static_cast<float>(def.magnitude) / 127.0f, -1.0f, 1.0f) * scale;
+    if (def.flags & kFFEffectFlagReversed) level = -level;
+    if (REXCVAR_GET(wheel_force_feedback_reverse)) level = -level;
+    effect.type = SDL_HAPTIC_CONSTANT;
+    effect.constant.direction.type = SDL_HAPTIC_STEERING_AXIS;
+    effect.constant.length = SDL_HAPTIC_INFINITY;
+    effect.constant.level = Level16(level);
+    if (what) {
+      *what = fmt::format("SDL constant force on the steering axis, level {:+} (meant as a push to the {})",
+                          effect.constant.level, effect.constant.level >= 0 ? "left" : "right");
+    }
+    *out = effect;
+    return true;
+  }
+
+  uint32_t sdl_type = 0;
+  const char* sdl_name = "";
+  switch (def.type) {
+    case kFFEffectSpring: sdl_type = SDL_HAPTIC_SPRING; sdl_name = "spring"; break;
+    case kFFEffectDamper: sdl_type = SDL_HAPTIC_DAMPER; sdl_name = "damper"; break;
+    case kFFEffectInertia: sdl_type = SDL_HAPTIC_INERTIA; sdl_name = "inertia"; break;
+    case kFFEffectFriction:
+      sdl_type = SDL_HAPTIC_FRICTION;
+      sdl_name = "friction";
+      // The nearest thing on a wheel without friction.
+      if (!(features & SDL_HAPTIC_FRICTION) && (features & SDL_HAPTIC_DAMPER)) {
+        sdl_type = SDL_HAPTIC_DAMPER;
+        sdl_name = "damper (this wheel has no friction effect)";
+      }
+      break;
+    default:
+      return false;
+  }
+  effect.type = static_cast<SDL_HapticEffectType>(sdl_type);
+  effect.condition.direction.type = SDL_HAPTIC_STEERING_AXIS;
+  effect.condition.length = SDL_HAPTIC_INFINITY;
+  effect.condition.right_coeff[0] = Level16(static_cast<float>(def.positive_coefficient) / 127.0f * scale);
+  effect.condition.left_coeff[0] = Level16(static_cast<float>(def.negative_coefficient) / 127.0f * scale);
+  effect.condition.right_sat[0] = Saturation16(static_cast<float>(def.positive_saturation) / 255.0f * scale);
+  effect.condition.left_sat[0] = Saturation16(static_cast<float>(def.negative_saturation) / 255.0f * scale);
+  if (what) {
+    *what = fmt::format("SDL {} on the steering axis, coefficients {:+}/{:+}, saturation {}/{}", sdl_name,
+                        effect.condition.right_coeff[0], effect.condition.left_coeff[0],
+                        effect.condition.right_sat[0], effect.condition.left_sat[0]);
+  }
+  *out = effect;
+  return true;
+}
+
+bool SDLWheel::DeviceHasType(const SDL_HapticEffect& effect) const {
+  return haptic_ != nullptr && (haptic_features_ & effect.type) != 0;
+}
+
+void SDLWheel::CreateOnDevice(Effect& effect) {
+  effect.sdl_id = -1;
+  effect.running = false;
+  const FFEffect& def = effect.def;
+  std::string title_side;
+  if (def.type == kFFEffectConstant) {
+    title_side = fmt::format("{}, magnitude {}, flags {:X}", EffectTypeName(def.type), def.magnitude, def.flags);
+  } else {
+    title_side = fmt::format("{}, coefficients {:+}/{:+}, saturation {}/{}", EffectTypeName(def.type),
+                             def.positive_coefficient, def.negative_coefficient, def.positive_saturation,
+                             def.negative_saturation);
+  }
+
+  SDL_HapticEffect sdl_effect;
+  std::string what;
+  std::string outcome;
+  if (!Translate(def, EffectScale(), &sdl_effect, &what)) {
+    what = fmt::format("type {} has no SDL counterpart", def.type);
+    outcome = "not played";
+  } else if (!haptic_) {
+    outcome = "no device (dry run)";
+  } else if (!DeviceHasType(sdl_effect)) {
+    outcome = "this wheel has no such effect: not played";
+  } else {
+    const SDL_HapticEffectID id = SDL_CreateHapticEffect(haptic_, &sdl_effect);
+    if (id < 0) {
+      outcome = fmt::format("the wheel refused it ({}): not played", SDL_GetError());
+    } else {
+      effect.sdl_id = id;
+      outcome = "loaded";
+    }
+  }
+  if (FFSay(true)) {
+    REXLOG_WARN("wheel: force feedback effect {}: {} -> {}: {}", def.id, title_side, what, outcome);
+  }
+}
+
+// The effects again, at the gain and direction of now (a device without a gain
+// control, or the reverse setting changed).
+void SDLWheel::UpdateDeviceEffects() {
+  applied_reverse_ = REXCVAR_GET(wheel_force_feedback_reverse);
+  if (!haptic_) {
+    return;
+  }
+  const float scale = EffectScale();
+  for (Effect& effect : effects_) {
+    SDL_HapticEffect sdl_effect;
+    if (effect.sdl_id < 0 || !Translate(effect.def, scale, &sdl_effect, nullptr)) {
+      continue;
+    }
+    if (!SDL_UpdateHapticEffect(haptic_, effect.sdl_id, &sdl_effect) && FFSay(true)) {
+      REXLOG_WARN("wheel: force feedback effect {} could not be updated: {}", effect.def.id, SDL_GetError());
+    }
+  }
+}
+
+void SDLWheel::ApplyGain() {
+  const float fraction = GainFraction();
+  applied_fraction_ = fraction;
+  if (!haptic_) {
+    return;
+  }
+  if (haptic_features_ & SDL_HAPTIC_GAIN) {
+    const int percent = static_cast<int>(std::lround(fraction * 100.0f));
+    if (percent != device_gain_percent_) {
+      device_gain_percent_ = percent;
+      if (!SDL_SetHapticGain(haptic_, percent) && FFSay(true)) {
+        REXLOG_WARN("wheel: force feedback gain {} % was refused: {}", percent, SDL_GetError());
+      }
+    }
+  } else {
+    UpdateDeviceEffects();
+  }
+}
+
+void SDLWheel::StartStop(Effect& effect, bool run) {
+  effect.running = run;
+  if (!haptic_ || effect.sdl_id < 0) {
+    return;
+  }
+  const bool ok = run ? SDL_RunHapticEffect(haptic_, effect.sdl_id, 1)
+                      : SDL_StopHapticEffect(haptic_, effect.sdl_id);
+  if (!ok && FFSay(true)) {
+    REXLOG_WARN("wheel: force feedback effect {} could not be {}: {}", effect.def.id,
+                run ? "started" : "stopped", SDL_GetError());
+  }
+}
+
+void SDLWheel::FFTick() {
+  if (!haptic_) {
+    return;
+  }
+  if (REXCVAR_GET(wheel_force_feedback_reverse) != applied_reverse_) {
+    UpdateDeviceEffects();
+  }
+  if (GainFraction() != applied_fraction_) {
+    ApplyGain();
+  }
+}
+
+bool SDLWheel::FFReset() {
+  if (!has_force_feedback()) {
+    return false;
+  }
+  if (haptic_) {
+    for (Effect& effect : effects_) {
+      if (effect.sdl_id >= 0) {
+        SDL_StopHapticEffect(haptic_, effect.sdl_id);
+        SDL_DestroyHapticEffect(haptic_, effect.sdl_id);
+      }
+    }
+  }
+  const size_t had = effects_.size();
+  effects_.clear();
+  gain_ = kFFGainMax;
+  ApplyGain();
+  if (FFSay(false)) {
+    REXLOG_WARN("wheel: force feedback: device reset -> {} effects stopped and removed, gain back to full",
+                had);
+  }
+  return true;
+}
+
+bool SDLWheel::FFSetEffects(const FFEffect* effects, size_t count) {
+  if (!has_force_feedback()) {
+    return false;
+  }
+  for (size_t i = 0; i < count; ++i) {
+    const FFEffect& def = effects[i];
+    auto found = std::find_if(effects_.begin(), effects_.end(),
+                              [&def](const Effect& effect) { return effect.def.id == def.id; });
+    if (found == effects_.end()) {
+      // A title has a handful; a list that keeps growing is a title gone wrong.
+      if (effects_.size() >= 64) {
+        continue;
+      }
+      effects_.emplace_back();
+      found = effects_.end() - 1;
+    } else if (haptic_ && found->sdl_id >= 0) {
+      SDL_StopHapticEffect(haptic_, found->sdl_id);
+      SDL_DestroyHapticEffect(haptic_, found->sdl_id);
+    }
+    const bool wanted = found->wanted;
+    found->def = def;
+    CreateOnDevice(*found);
+    if (wanted) {
+      StartStop(*found, true);
+    }
+  }
+  return true;
+}
+
+bool SDLWheel::FFOperate(const FFOperation* operations, size_t count) {
+  if (!has_force_feedback()) {
+    return false;
+  }
+  // A title may send "stop, start" for an effect that is to keep playing, every
+  // few frames: only what the list comes to is passed on.
+  for (size_t i = 0; i < count; ++i) {
+    const FFOperation& operation = operations[i];
+    const auto found = std::find_if(effects_.begin(), effects_.end(), [&operation](const Effect& effect) {
+      return effect.def.id == operation.id;
+    });
+    if (found == effects_.end()) {
+      if (FFSay(true)) {
+        REXLOG_WARN("wheel: force feedback: operation {} on effect {}, which was never defined",
+                    operation.op, operation.id);
+      }
+      continue;
+    }
+    if (operation.op == kFFOperationStart) {
+      found->wanted = true;
+    } else if (operation.op == kFFOperationStop) {
+      found->wanted = false;
+    } else if (FFSay(true)) {
+      REXLOG_WARN("wheel: force feedback: unknown operation {} on effect {}", operation.op, operation.id);
+    }
+  }
+  std::string changes;
+  for (Effect& effect : effects_) {
+    if (effect.wanted == effect.running) {
+      continue;
+    }
+    StartStop(effect, effect.wanted);
+    if (!changes.empty()) changes += ", ";
+    changes += fmt::format("{} {} (effect {}{})", effect.wanted ? "start" : "stop",
+                           EffectTypeName(effect.def.type), effect.def.id,
+                           (haptic_ && effect.sdl_id < 0) ? ", not on this wheel" : "");
+  }
+  if (!changes.empty() && FFSay(false)) {
+    REXLOG_WARN("wheel: force feedback: {}", changes);
+  }
+  return true;
+}
+
+bool SDLWheel::FFSetGain(uint32_t gain) {
+  if (!has_force_feedback()) {
+    return false;
+  }
+  gain = std::min(gain, kFFGainMax);
+  if (gain == gain_) {
+    return true;
+  }
+  gain_ = gain;
+  ApplyGain();
+  if (FFSay(false)) {
+    const int percent = static_cast<int>(std::lround(GainFraction() * 100.0f));
+    REXLOG_WARN("wheel: force feedback: gain {} of {} (strength setting {} %) -> {} {} %", gain, kFFGainMax,
+                REXCVAR_GET(wheel_force_feedback_strength),
+                (haptic_ && !(haptic_features_ & SDL_HAPTIC_GAIN)) ? "effects scaled to" : "device gain",
+                percent);
+  }
+  return true;
+}
+
+}  // namespace rex::input::sdl

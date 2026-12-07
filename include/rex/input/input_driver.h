@@ -14,6 +14,7 @@
 #include <functional>
 
 #include <rex/input/input.h>
+#include <rex/input/wheel.h>
 #include <rex/kernel.h>
 #include <rex/ui/window.h>
 
@@ -37,6 +38,31 @@ class InputDriver {
   virtual X_RESULT SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration) = 0;
   virtual X_RESULT GetKeystroke(uint32_t user_index, uint32_t flags,
                                 X_INPUT_KEYSTROKE* out_keystroke) = 0;
+
+  // Steering wheel (see rex/input/wheel.h). A driver without one answers
+  // "not connected" to all of these, which is the default.
+  //
+  // GetWheelState: X_ERROR_SUCCESS when `user_index` holds a wheel; `out_state`
+  // may be null to only ask.
+  virtual X_RESULT GetWheelState(uint32_t /*user_index*/, WheelState* /*out_state*/) {
+    return X_ERROR_DEVICE_NOT_CONNECTED;
+  }
+  // Force feedback: forget every effect and stop the motor.
+  virtual X_RESULT WheelFFReset(uint32_t /*user_index*/) { return X_ERROR_DEVICE_NOT_CONNECTED; }
+  // Force feedback: define (or redefine) effects by id.
+  virtual X_RESULT WheelFFSetEffects(uint32_t /*user_index*/, const FFEffect* /*effects*/,
+                                     size_t /*count*/) {
+    return X_ERROR_DEVICE_NOT_CONNECTED;
+  }
+  // Force feedback: start / stop effects, in list order.
+  virtual X_RESULT WheelFFOperate(uint32_t /*user_index*/, const FFOperation* /*operations*/,
+                                  size_t /*count*/) {
+    return X_ERROR_DEVICE_NOT_CONNECTED;
+  }
+  // Force feedback: overall strength, 0..kFFGainMax.
+  virtual X_RESULT WheelFFSetGain(uint32_t /*user_index*/, uint32_t /*gain*/) {
+    return X_ERROR_DEVICE_NOT_CONNECTED;
+  }
 
   virtual void OnWindowAvailable(rex::ui::Window* /*window*/) {}
 

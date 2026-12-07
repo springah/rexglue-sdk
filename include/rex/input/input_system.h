@@ -42,6 +42,15 @@ class InputSystem : public system::IInputSystem {
   X_RESULT SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration);
   X_RESULT GetKeystroke(uint32_t user_index, uint32_t flags, X_INPUT_KEYSTROKE* out_keystroke);
 
+  // Steering wheel and its force feedback (rex/input/wheel.h): the first driver
+  // that holds a wheel for the user answers. X_ERROR_DEVICE_NOT_CONNECTED when
+  // none does.
+  X_RESULT GetWheelState(uint32_t user_index, WheelState* out_state);
+  X_RESULT WheelFFReset(uint32_t user_index);
+  X_RESULT WheelFFSetEffects(uint32_t user_index, const FFEffect* effects, size_t count);
+  X_RESULT WheelFFOperate(uint32_t user_index, const FFOperation* operations, size_t count);
+  X_RESULT WheelFFSetGain(uint32_t user_index, uint32_t gain);
+
  private:
   rex::ui::Window* window_ = nullptr;
 
