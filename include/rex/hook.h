@@ -69,6 +69,40 @@
   }
 
 // Export: hook + register in global registry for kernel ordinal lookup.
+#if defined(REX_RUNTIME_OVERRIDABLE_EXPORTS) && !defined(__APPLE__)
+// The static runtime (REXGLUE_STATIC_RUNTIME), compiling its own kernel
+// exports. A host may define a kernel export of its own (a title-specific
+// `__imp__XamShowAchievementsUI`, say). With the runtime in a DLL that just
+// works: the executable's definition is the one its recompiled code binds to.
+// With the runtime linked into the executable the two definitions meet in one
+// link and collide. So here the SDK's definition lives under `<name>__sdk`
+// and `<name>` is a weak alias of it -- the same shape the generated code uses
+// for guest functions -- and a host definition of `<name>` replaces it.
+#define REX_EXPORT_WEAK_ALIAS_(name) \
+  extern "C" __attribute__((weak, alias(#name "__sdk"))) REX_FUNC(name);
+
+#define REX_EXPORT(name, function)   \
+  REX_HOOK(name##__sdk, function)    \
+  REX_EXPORT_WEAK_ALIAS_(name)       \
+  static rex::ppc::detail::PPCFuncRegistrar _ppc_reg_##name(#name, &name);
+
+#define REX_EXPORT_STUB(name)       \
+  extern "C" REX_FUNC(name##__sdk) { \
+    (void)base;                     \
+    REXKRNL_WARN("{} STUB", #name); \
+  }                                 \
+  REX_EXPORT_WEAK_ALIAS_(name)      \
+  static rex::ppc::detail::PPCFuncRegistrar _ppc_reg_##name(#name, &name);
+
+#define REX_EXPORT_STUB_RETURN(name, retval)                                         \
+  extern "C" REX_FUNC(name##__sdk) {                                                 \
+    (void)base;                                                                      \
+    REXKRNL_WARN("{} STUB - returning {:#x}", #name, static_cast<uint32_t>(retval)); \
+    ctx.r3.u64 = (retval);                                                           \
+  }                                                                                  \
+  REX_EXPORT_WEAK_ALIAS_(name)                                                       \
+  static rex::ppc::detail::PPCFuncRegistrar _ppc_reg_##name(#name, &name);
+#else
 #define REX_EXPORT(name, function) \
   REX_HOOK(name, function)         \
   static rex::ppc::detail::PPCFuncRegistrar _ppc_reg_##name(#name, &name);
@@ -80,6 +114,7 @@
 #define REX_EXPORT_STUB_RETURN(name, retval) \
   REX_STUB_RETURN(name, retval)              \
   static rex::ppc::detail::PPCFuncRegistrar _ppc_reg_##name(#name, &name);
+#endif
 
 namespace rex {
 

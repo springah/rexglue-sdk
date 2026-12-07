@@ -59,6 +59,10 @@ add_library(rex::kernel ALIAS rexruntime)
 
 if(REXGLUE_STATIC_RUNTIME)
     target_compile_definitions(rexruntime PUBLIC REXGLUE_STATIC_RUNTIME=1)
+    # The runtime's own kernel exports become weak aliases, so a host that
+    # defines one of its own (as it could against the DLL) still links. Private:
+    # only the runtime's sources get the weak form. See rex/hook.h.
+    target_compile_definitions(rexruntime PRIVATE REX_RUNTIME_OVERRIDABLE_EXPORTS=1)
 else()
     set_target_properties(rexruntime PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS TRUE)
 endif()
