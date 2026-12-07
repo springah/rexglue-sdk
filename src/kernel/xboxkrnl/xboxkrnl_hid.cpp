@@ -145,7 +145,8 @@ u32 XInputdFFEffectOperation_entry(u32 device_context, mapped_void operations, u
     count = std::min<u32>(count, 64);
     const auto* words = operations.as_array<uint32_t>();
     for (u32 i = 0; i < count; ++i) {
-      list.push_back({static_cast<uint32_t>(words[i * 2]), static_cast<uint32_t>(words[i * 2 + 1])});
+      list.push_back(
+          {static_cast<uint32_t>(words[i * 2]), static_cast<uint32_t>(words[i * 2 + 1])});
     }
   }
   if (input->WheelFFOperate(rex::input::kWheelUserIndex, list.data(), list.size()) !=

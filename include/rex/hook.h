@@ -81,17 +81,17 @@
 #define REX_EXPORT_WEAK_ALIAS_(name) \
   extern "C" __attribute__((weak, alias(#name "__sdk"))) REX_FUNC(name);
 
-#define REX_EXPORT(name, function)   \
-  REX_HOOK(name##__sdk, function)    \
-  REX_EXPORT_WEAK_ALIAS_(name)       \
+#define REX_EXPORT(name, function) \
+  REX_HOOK(name##__sdk, function)  \
+  REX_EXPORT_WEAK_ALIAS_(name)     \
   static rex::ppc::detail::PPCFuncRegistrar _ppc_reg_##name(#name, &name);
 
-#define REX_EXPORT_STUB(name)       \
+#define REX_EXPORT_STUB(name)        \
   extern "C" REX_FUNC(name##__sdk) { \
-    (void)base;                     \
-    REXKRNL_WARN("{} STUB", #name); \
-  }                                 \
-  REX_EXPORT_WEAK_ALIAS_(name)      \
+    (void)base;                      \
+    REXKRNL_WARN("{} STUB", #name);  \
+  }                                  \
+  REX_EXPORT_WEAK_ALIAS_(name)       \
   static rex::ppc::detail::PPCFuncRegistrar _ppc_reg_##name(#name, &name);
 
 #define REX_EXPORT_STUB_RETURN(name, retval)                                         \

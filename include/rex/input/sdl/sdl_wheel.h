@@ -142,9 +142,9 @@ class SDLWheel {
   uint32_t haptic_features_ = 0;
   std::vector<Effect> effects_;
   uint32_t gain_ = kFFGainMax;
-  int device_gain_percent_ = -1;   // last SDL_SetHapticGain, -1 = none yet
-  float applied_fraction_ = -1.0f; // GainFraction() when gain was last applied
-  bool applied_reverse_ = false;   // wheel_force_feedback_reverse when the effects were last built
+  int device_gain_percent_ = -1;    // last SDL_SetHapticGain, -1 = none yet
+  float applied_fraction_ = -1.0f;  // GainFraction() when gain was last applied
+  bool applied_reverse_ = false;    // wheel_force_feedback_reverse when the effects were last built
   uint32_t ff_log_lines_ = 0;
 };
 

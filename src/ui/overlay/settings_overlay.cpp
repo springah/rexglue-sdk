@@ -563,17 +563,25 @@ namespace {
 OverlayFontPicker g_font_picker;
 }  // namespace
 
-void SetSettingsOverlayFontPicker(OverlayFontPicker picker) { g_font_picker = std::move(picker); }
+void SetSettingsOverlayFontPicker(OverlayFontPicker picker) {
+  g_font_picker = std::move(picker);
+}
 
-void SetSettingsOverlayHiddenCvars(OverlayCvarFilter filter) { g_hidden_filter = std::move(filter); }
+void SetSettingsOverlayHiddenCvars(OverlayCvarFilter filter) {
+  g_hidden_filter = std::move(filter);
+}
 
 void SetSettingsOverlayAdvancedCvars(OverlayCvarFilter filter) {
   g_advanced_filter = std::move(filter);
 }
 
-void SetSettingsOverlayCvarLabels(OverlayCvarLabeler labeler) { g_labeler = std::move(labeler); }
+void SetSettingsOverlayCvarLabels(OverlayCvarLabeler labeler) {
+  g_labeler = std::move(labeler);
+}
 
-void SetSettingsOverlayDisplayRows(std::function<void()> draw) { g_display_rows = std::move(draw); }
+void SetSettingsOverlayDisplayRows(std::function<void()> draw) {
+  g_display_rows = std::move(draw);
+}
 
 void SettingsDialog::OnDraw(ImGuiIO& io) {
   auto& registry = rex::cvar::GetRegistry();

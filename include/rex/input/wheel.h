@@ -27,7 +27,7 @@ struct WheelState {
   float brake = 0.0f;        // 0 (released) .. 1
   bool shift_up = false;     // sequential shifter / paddle, held
   bool shift_down = false;
-  uint8_t gear = 0;          // H-pattern shifter position 1..6; 0 = neutral or no shifter
+  uint8_t gear = 0;  // H-pattern shifter position 1..6; 0 = neutral or no shifter
   bool has_h_shifter = false;
   float rotation_degrees = 270.0f;  // lock to lock, as the wheel is set up
   bool force_feedback = false;      // the XInputdFF* calls reach a device (or the dry run)
