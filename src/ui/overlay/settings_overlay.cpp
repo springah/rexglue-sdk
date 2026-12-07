@@ -65,12 +65,27 @@ bool IsUserFacingCategory(const std::string& cat) {
   return false;
 }
 
+// The app's hooks (see settings_overlay.h).
+rex::ui::OverlayCvarFilter g_hidden_filter;
+rex::ui::OverlayCvarFilter g_advanced_filter;
+rex::ui::OverlayCvarLabeler g_labeler;
+std::function<void()> g_display_rows;
+
+bool IsHiddenByApp(std::string_view name) {
+  return g_hidden_filter && g_hidden_filter(name);
+}
+
 // Whether a cvar should appear given the current simple/advanced mode. Advanced
-// shows everything; simple hides debug-only cvars and non-player categories.
+// shows everything the app has not hidden; simple hides debug-only cvars,
+// non-player categories and the cvars the app marked as advanced.
 bool IsCvarVisible(const rex::cvar::FlagEntry& entry, bool show_advanced) {
+  if (IsHiddenByApp(entry.name))
+    return false;
   if (show_advanced)
     return true;
   if (entry.is_debug_only)
+    return false;
+  if (g_advanced_filter && g_advanced_filter(entry.name))
     return false;
   return IsUserFacingCategory(entry.category);
 }
@@ -207,15 +222,16 @@ void SettingsDialog::DrawDisplaySection() {
   ImGui::TableSetupColumn("##value", ImGuiTableColumnFlags_WidthStretch, 0.55f);
 
   // Resolution preset: sets the shared `resolution` cvar (guest video mode +
-  // startup window size). Applies on next launch.
-  ImGui::TableNextRow();
-  ImGui::TableNextColumn();
-  ImGui::AlignTextToFramePadding();
-  ImGui::TextUnformatted("Resolution");
-  if (ImGui::IsItemHovered())
-    ImGui::SetTooltip("Render resolution and window size\n[Requires restart to take effect]");
-  ImGui::TableNextColumn();
-  {
+  // startup window size). Applies on next launch. Not for an app that hid the
+  // cvar (one whose guest video mode must stay as it is).
+  if (!IsHiddenByApp("resolution")) {
+    ImGui::TableNextRow();
+    ImGui::TableNextColumn();
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted("Resolution");
+    if (ImGui::IsItemHovered())
+      ImGui::SetTooltip("Render resolution and window size\n[Requires restart to take effect]");
+    ImGui::TableNextColumn();
     static const char* kResolutionPresets[] = {"(default)", "1280x720",  "1600x900",
                                                "1920x1080", "2560x1440", "3840x2160"};
     std::string current_res = rex::cvar::Query<std::string>("resolution");
@@ -282,6 +298,9 @@ void SettingsDialog::DrawDisplaySection() {
     }
   }
 
+  if (g_display_rows)
+    g_display_rows();
+
   ImGui::EndTable();
   ImGui::Spacing();
 }
@@ -303,7 +322,11 @@ void SettingsDialog::DrawCvarRow(const rex::cvar::FlagEntry& entry) {
     ImGui::TextColored(ImVec4(0.35f, 0.7f, 1.0f, 1.0f), "*");
     ImGui::SameLine(0.0f, 4.0f);
   }
-  ImGui::TextColored(LifecycleColor(entry.lifecycle), "%s", entry.name.c_str());
+  std::string_view label = g_labeler ? g_labeler(entry.name) : std::string_view{};
+  if (label.empty())
+    label = entry.name;
+  ImGui::TextColored(LifecycleColor(entry.lifecycle), "%.*s", static_cast<int>(label.size()),
+                     label.data());
   if (ImGui::IsItemHovered()) {
     const char* lifecycle_label = "";
     switch (entry.lifecycle) {
@@ -536,7 +559,23 @@ void SettingsDialog::DrawKeybindRow(const rex::cvar::FlagEntry& entry) {
   ImGui::PopID();
 }
 
-void SettingsDialog::OnDraw(ImGuiIO& /*io*/) {
+namespace {
+OverlayFontPicker g_font_picker;
+}  // namespace
+
+void SetSettingsOverlayFontPicker(OverlayFontPicker picker) { g_font_picker = std::move(picker); }
+
+void SetSettingsOverlayHiddenCvars(OverlayCvarFilter filter) { g_hidden_filter = std::move(filter); }
+
+void SetSettingsOverlayAdvancedCvars(OverlayCvarFilter filter) {
+  g_advanced_filter = std::move(filter);
+}
+
+void SetSettingsOverlayCvarLabels(OverlayCvarLabeler labeler) { g_labeler = std::move(labeler); }
+
+void SetSettingsOverlayDisplayRows(std::function<void()> draw) { g_display_rows = std::move(draw); }
+
+void SettingsDialog::OnDraw(ImGuiIO& io) {
   auto& registry = rex::cvar::GetRegistry();
   const bool show_advanced = REXCVAR_QUERY(bool, settings_show_advanced);
 
@@ -581,7 +620,16 @@ void SettingsDialog::OnDraw(ImGuiIO& /*io*/) {
 
   const std::string search(search_buf_);
   const bool searching = !search.empty();
-  const float scale = static_cast<float>(REXCVAR_GET(overlay_scale));
+  // With an app font (SetSettingsOverlayFontPicker) the layout unit follows the
+  // font's size (what overlay_scale is for the 10 px base font), so the window,
+  // panel and indents keep their proportions. The font is pushed, not applied
+  // with SetWindowFontScale: a pushed font reaches the child panes, the combo
+  // popups and the tooltips too, and it is drawn at the size it was baked at.
+  ImFont* font = g_font_picker ? g_font_picker(io.DisplaySize.y) : nullptr;
+  const float scale =
+      font ? font->LegacySize / 10.0f : static_cast<float>(REXCVAR_GET(overlay_scale));
+  if (font)
+    ImGui::PushFont(font, font->LegacySize);
 
   // Open at the scaled size, but never larger than the host viewport, and clamp
   // every frame so the window + resize grips stay on-screen at any overlay_scale.
@@ -590,15 +638,25 @@ void SettingsDialog::OnDraw(ImGuiIO& /*io*/) {
   want.x = std::min(want.x, work_size.x * 0.95f);
   want.y = std::min(want.y, work_size.y * 0.95f);
   ImGui::SetNextWindowSize(want, ImGuiCond_FirstUseEver);
+  // Open inside the viewport. ImGui's default corner (60, 60) plus a window
+  // that is 95% of the viewport tall put the bottom bar off-screen.
+  const ImVec2 work_pos = ImGui::GetMainViewport()->WorkPos;
+  ImGui::SetNextWindowPos(
+      ImVec2(work_pos.x + std::clamp((work_size.x - want.x) * 0.5f, 0.0f, 6.0f * scale),
+             work_pos.y + std::clamp((work_size.y - want.y) * 0.5f, 0.0f, 6.0f * scale)),
+      ImGuiCond_FirstUseEver);
   ImGui::SetNextWindowSizeConstraints(
       ImVec2(std::min(320.0f * scale, work_size.x), std::min(240.0f * scale, work_size.y)),
       work_size);
   ImGui::SetNextWindowBgAlpha(0.85f);
   if (!ImGui::Begin("Settings##rex", nullptr, ImGuiWindowFlags_NoCollapse)) {
     ImGui::End();
+    if (font)
+      ImGui::PopFont();
     return;
   }
-  ImGui::SetWindowFontScale(scale);
+  if (!font)
+    ImGui::SetWindowFontScale(scale);
 
   // Header: search box (full width) + the simple/advanced toggle.
   ImGui::SetNextItemWidth(-1.0f);
@@ -728,8 +786,17 @@ void SettingsDialog::OnDraw(ImGuiIO& /*io*/) {
       rex::cvar::SaveConfig(config_path_);
   }
   ImGui::SameLine();
-  if (ImGui::Button("Reset all to defaults"))
-    rex::cvar::ResetAllToDefaults();
+  if (ImGui::Button("Reset all to defaults")) {
+    // The cvars the app hid keep their values: the player cannot see them reset.
+    if (g_hidden_filter) {
+      for (auto& entry : registry) {
+        if (!IsHiddenByApp(entry.name))
+          rex::cvar::ResetToDefault(entry.name);
+      }
+    } else {
+      rex::cvar::ResetAllToDefaults();
+    }
+  }
   if (ImGui::IsItemHovered())
     ImGui::SetTooltip("Reset every setting to its default (cannot be undone)");
   ImGui::SameLine();
@@ -740,6 +807,8 @@ void SettingsDialog::OnDraw(ImGuiIO& /*io*/) {
   }
 
   ImGui::End();
+  if (font)
+    ImGui::PopFont();
 }
 
 }  // namespace rex::ui

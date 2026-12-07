@@ -13,13 +13,46 @@
 #include <filesystem>
 #include <functional>
 #include <string>
+#include <string_view>
 #include <rex/ui/imgui_dialog.h>
 
 namespace rex::cvar {
 struct FlagEntry;
 }
 
+struct ImFont;
+
 namespace rex::ui {
+
+// The app's own font for the settings overlay, picked for the display height
+// every frame (an ImFont the app baked into the drawer's atlas, at the size it
+// wants). The overlay then draws with that font at its baked size and scales
+// its layout with it, instead of the 10 px base font stretched by
+// overlay_scale. A null picker, or nullptr from it, keeps the stretched base
+// font. (Same hook as futari_recomp's SDK tree, 2026-11-07.)
+using OverlayFontPicker = std::function<ImFont*(float display_height)>;
+void SetSettingsOverlayFontPicker(OverlayFontPicker picker);
+
+// The app's say over which cvars the overlay lists, by cvar name.
+//
+// Hidden: in neither view, and "Reset all to defaults" leaves them alone (the
+// player cannot see them change). Hiding "resolution" also drops the Display
+// section's Resolution row. (As in futari_recomp's SDK tree, 2026-11-10.)
+//
+// Advanced: listed only with "Show advanced settings" on, whatever category
+// they are in.
+using OverlayCvarFilter = std::function<bool(std::string_view name)>;
+void SetSettingsOverlayHiddenCvars(OverlayCvarFilter filter);
+void SetSettingsOverlayAdvancedCvars(OverlayCvarFilter filter);
+
+// A row's label in place of the raw cvar name. An empty answer keeps the name.
+using OverlayCvarLabeler = std::function<std::string_view(std::string_view name)>;
+void SetSettingsOverlayCvarLabels(OverlayCvarLabeler labeler);
+
+// Rows of the app's own at the end of the Display section. Called inside that
+// section's two-column table: per row, TableNextRow, TableNextColumn + the
+// label, TableNextColumn + the widget.
+void SetSettingsOverlayDisplayRows(std::function<void()> draw);
 
 class SettingsDialog : public ImGuiDialog {
  public:
