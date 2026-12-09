@@ -18,8 +18,12 @@
 #include <rex/ui/window.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <string>
+#include <vector>
 
 #if REX_PLATFORM_WIN32
 #include <Windows.h>
@@ -33,6 +37,12 @@ REXCVAR_DEFINE_DOUBLE(mnk_sensitivity, 1.0, "Input", "Mouse sensitivity for righ
 REXCVAR_DEFINE_BOOL(mnk_mouse_capture, false, "Input",
                     "Capture/hide the mouse and map its motion to the right stick. Off by default "
                     "(keyboard-only play); enable per-game for titles that use mouse aim.");
+
+REXCVAR_DEFINE_INT32(
+    mnk_stick_ramp_ms, 0, "Input",
+    "Time in milliseconds for a held left-stick key to reach full deflection, and to "
+    "let go again (0 = at once). A short ramp makes keyboard steering less abrupt")
+    .range(0, 1000);
 
 REXCVAR_DEFINE_STRING(keybind_a, "Space", "Input/Keybinds/Controller", "A button");
 REXCVAR_DEFINE_STRING(keybind_b, "Shift", "Input/Keybinds/Controller", "B button");
@@ -114,12 +124,82 @@ bool MnkInputDriver::IsEnabled() const {
   return REXCVAR_GET(mnk_mode);
 }
 
+// A bind names one key ("Space") or several, separated by commas ("Up, W"):
+// any of them counts. Calls fn with each key of the bind that parses.
+template <typename Fn>
+static void ForEachBindKey(const std::string& bind, Fn&& fn) {
+  size_t at = 0;
+  while (at <= bind.size()) {
+    size_t end = bind.find(',', at);
+    if (end == std::string::npos)
+      end = bind.size();
+    size_t first = at;
+    size_t last = end;
+    while (first < last && bind[first] == ' ')
+      ++first;
+    while (last > first && bind[last - 1] == ' ')
+      --last;
+    if (last > first) {
+      const VirtualKey vk = rex::ui::ParseVirtualKey(bind.substr(first, last - first));
+      if (vk != VirtualKey::kNone)
+        fn(vk);
+    }
+    at = end + 1;
+  }
+}
+
+// Developer switch for unattended runs: MNK_KEY_SCRIPT="38:Return 46:Space 92:Up:7000"
+// holds each named key from that many seconds after the driver's first state
+// read, for 150 ms or the given number of milliseconds, as if it were pressed
+// on the keyboard. It goes through the binds like a real key, and the driver
+// then answers without the window having to be in front. Nothing is typed into
+// any window.
+struct ScriptedKey {
+  double at;
+  double hold;
+  uint16_t vk;
+};
+
+static const std::vector<ScriptedKey>& KeyScript() {
+  static const std::vector<ScriptedKey> script = [] {
+    std::vector<ScriptedKey> keys;
+    const char* text = std::getenv("MNK_KEY_SCRIPT");
+    if (text == nullptr) {
+      return keys;
+    }
+    std::string all(text);
+    size_t at = 0;
+    while (at < all.size()) {
+      size_t end = all.find(' ', at);
+      if (end == std::string::npos)
+        end = all.size();
+      const std::string item = all.substr(at, end - at);
+      at = end + 1;
+      const size_t c1 = item.find(':');
+      if (c1 == std::string::npos)
+        continue;
+      const size_t c2 = item.find(':', c1 + 1);
+      const std::string name =
+          item.substr(c1 + 1, c2 == std::string::npos ? std::string::npos : c2 - c1 - 1);
+      const VirtualKey vk = rex::ui::ParseVirtualKey(name);
+      if (vk == VirtualKey::kNone || static_cast<uint16_t>(vk) >= 256)
+        continue;
+      const double hold_ms = c2 == std::string::npos ? 150.0 : std::atof(item.c_str() + c2 + 1);
+      keys.push_back({std::atof(item.c_str()), hold_ms / 1000.0, static_cast<uint16_t>(vk)});
+    }
+    REXLOG_WARN("mnk: {} scripted key presses from MNK_KEY_SCRIPT", keys.size());
+    return keys;
+  }();
+  return script;
+}
+
 static bool IsBindPressed(const bool (&key_down)[256], const std::string& cvar_val) {
-  VirtualKey vk = rex::ui::ParseVirtualKey(cvar_val);
-  if (vk == VirtualKey::kNone)
-    return false;
-  uint16_t idx = static_cast<uint16_t>(vk);
-  return idx < 256 && key_down[idx];
+  bool pressed = false;
+  ForEachBindKey(cvar_val, [&](VirtualKey vk) {
+    const uint16_t idx = static_cast<uint16_t>(vk);
+    pressed = pressed || (idx < 256 && key_down[idx]);
+  });
+  return pressed;
 }
 
 X_RESULT MnkInputDriver::GetCapabilities(uint32_t user_index, uint32_t flags,
@@ -152,7 +232,8 @@ X_RESULT MnkInputDriver::GetState(uint32_t user_index, X_INPUT_STATE* out_state)
 
   UpdateMouseCapture();
 
-  if (!is_active() || !has_focus_) {
+  const std::vector<ScriptedKey>& script = KeyScript();
+  if (script.empty() && (!is_active() || !has_focus_)) {
     if (out_state) {
       std::memset(out_state, 0, sizeof(*out_state));
       out_state->packet_number = packet_number_;
@@ -162,51 +243,83 @@ X_RESULT MnkInputDriver::GetState(uint32_t user_index, X_INPUT_STATE* out_state)
 
   std::lock_guard lock(state_mutex_);
 
+  // The keys held now: the real ones, plus the scripted ones of a test run.
+  bool keys[256];
+  std::memcpy(keys, key_down_, sizeof(keys));
+  if (!script.empty()) {
+    static const auto t0 = std::chrono::steady_clock::now();
+    const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    for (const ScriptedKey& key : script) {
+      if (t >= key.at && t < key.at + key.hold) {
+        keys[key.vk] = true;
+      }
+    }
+  }
+
   uint16_t buttons = 0;
-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_a)))
+  if (IsBindPressed(keys, REXCVAR_GET(keybind_a)))
     buttons |= X_INPUT_GAMEPAD_A;
-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_b)))
+  if (IsBindPressed(keys, REXCVAR_GET(keybind_b)))
     buttons |= X_INPUT_GAMEPAD_B;
-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_x)))
+  if (IsBindPressed(keys, REXCVAR_GET(keybind_x)))
     buttons |= X_INPUT_GAMEPAD_X;
-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_y)))
+  if (IsBindPressed(keys, REXCVAR_GET(keybind_y)))
     buttons |= X_INPUT_GAMEPAD_Y;
-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_left_shoulder)))
+  if (IsBindPressed(keys, REXCVAR_GET(keybind_left_shoulder)))
     buttons |= X_INPUT_GAMEPAD_LEFT_SHOULDER;
-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_right_shoulder)))
+  if (IsBindPressed(keys, REXCVAR_GET(keybind_right_shoulder)))
     buttons |= X_INPUT_GAMEPAD_RIGHT_SHOULDER;
-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_lstick_press)))
+  if (IsBindPressed(keys, REXCVAR_GET(keybind_lstick_press)))
     buttons |= X_INPUT_GAMEPAD_LEFT_THUMB;
-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_rstick_press)))
+  if (IsBindPressed(keys, REXCVAR_GET(keybind_rstick_press)))
     buttons |= X_INPUT_GAMEPAD_RIGHT_THUMB;
-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_back)))
+  if (IsBindPressed(keys, REXCVAR_GET(keybind_back)))
     buttons |= X_INPUT_GAMEPAD_BACK;
-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_start)))
+  if (IsBindPressed(keys, REXCVAR_GET(keybind_start)))
     buttons |= X_INPUT_GAMEPAD_START;
-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_guide)))
+  if (IsBindPressed(keys, REXCVAR_GET(keybind_guide)))
     buttons |= X_INPUT_GAMEPAD_GUIDE;
-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_dpad_up)))
+  if (IsBindPressed(keys, REXCVAR_GET(keybind_dpad_up)))
     buttons |= X_INPUT_GAMEPAD_DPAD_UP;
-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_dpad_down)))
+  if (IsBindPressed(keys, REXCVAR_GET(keybind_dpad_down)))
     buttons |= X_INPUT_GAMEPAD_DPAD_DOWN;
-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_dpad_left)))
+  if (IsBindPressed(keys, REXCVAR_GET(keybind_dpad_left)))
     buttons |= X_INPUT_GAMEPAD_DPAD_LEFT;
-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_dpad_right)))
+  if (IsBindPressed(keys, REXCVAR_GET(keybind_dpad_right)))
     buttons |= X_INPUT_GAMEPAD_DPAD_RIGHT;
 
-  uint8_t lt = IsBindPressed(key_down_, REXCVAR_GET(keybind_left_trigger)) ? 0xFF : 0;
-  uint8_t rt = IsBindPressed(key_down_, REXCVAR_GET(keybind_right_trigger)) ? 0xFF : 0;
+  uint8_t lt = IsBindPressed(keys, REXCVAR_GET(keybind_left_trigger)) ? 0xFF : 0;
+  uint8_t rt = IsBindPressed(keys, REXCVAR_GET(keybind_right_trigger)) ? 0xFF : 0;
 
   int32_t lx = 0;
   int32_t ly = 0;
-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_lstick_left)))
+  if (IsBindPressed(keys, REXCVAR_GET(keybind_lstick_left)))
     lx -= INT16_MAX;
-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_lstick_right)))
+  if (IsBindPressed(keys, REXCVAR_GET(keybind_lstick_right)))
     lx += INT16_MAX;
-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_lstick_up)))
+  if (IsBindPressed(keys, REXCVAR_GET(keybind_lstick_up)))
     ly += INT16_MAX;
-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_lstick_down)))
+  if (IsBindPressed(keys, REXCVAR_GET(keybind_lstick_down)))
     ly -= INT16_MAX;
+  // mnk_stick_ramp_ms: the keys only say "all the way" or "not at all"; move
+  // the stick toward that over the ramp time instead of jumping there. Going
+  // through the centre (left held, then right) covers twice the distance.
+  if (const int32_t ramp_ms = REXCVAR_GET(mnk_stick_ramp_ms); ramp_ms > 0) {
+    static double level_x = 0.0, level_y = 0.0;
+    static auto last = std::chrono::steady_clock::now();
+    const auto now = std::chrono::steady_clock::now();
+    const double step =
+        std::min(1.0, std::chrono::duration<double, std::milli>(now - last).count() / ramp_ms);
+    last = now;
+    const auto approach = [step](double level, int32_t target) {
+      const double want = target > 0 ? 1.0 : target < 0 ? -1.0 : 0.0;
+      return want > level ? std::min(want, level + step) : std::max(want, level - step);
+    };
+    level_x = approach(level_x, lx);
+    level_y = approach(level_y, ly);
+    lx = static_cast<int32_t>(std::lround(level_x * INT16_MAX));
+    ly = static_cast<int32_t>(std::lround(level_y * INT16_MAX));
+  }
 
   // Right stick from mouse motion — only when mouse capture is on; otherwise
   // the cursor moves freely and its deltas would be meaningless/jittery.
@@ -221,13 +334,13 @@ X_RESULT MnkInputDriver::GetState(uint32_t user_index, X_INPUT_STATE* out_state)
   mouse_dx_ = 0;
   mouse_dy_ = 0;
   // Right stick keys add to the mouse deflection (clamped below).
-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_rstick_left)))
+  if (IsBindPressed(keys, REXCVAR_GET(keybind_rstick_left)))
     rx -= INT16_MAX;
-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_rstick_right)))
+  if (IsBindPressed(keys, REXCVAR_GET(keybind_rstick_right)))
     rx += INT16_MAX;
-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_rstick_up)))
+  if (IsBindPressed(keys, REXCVAR_GET(keybind_rstick_up)))
     ry += INT16_MAX;
-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_rstick_down)))
+  if (IsBindPressed(keys, REXCVAR_GET(keybind_rstick_down)))
     ry -= INT16_MAX;
 
   auto clamp16 = [](int32_t v) -> int16_t {
@@ -299,9 +412,9 @@ void MnkInputDriver::EnqueueKeystroke(uint16_t vk_pad, bool down) {
 void MnkInputDriver::EnqueueKeystrokesForKey(uint16_t vk, bool down) {
   using VK = rex::ui::VirtualKey;
   auto match = [&](const std::string& bind, VK pad) {
-    if (bind.empty())
-      return;
-    if (static_cast<uint16_t>(rex::ui::ParseVirtualKey(bind)) == vk)
+    bool hit = false;
+    ForEachBindKey(bind, [&](VK key) { hit = hit || static_cast<uint16_t>(key) == vk; });
+    if (hit)
       EnqueueKeystroke(static_cast<uint16_t>(pad), down);
   };
   match(REXCVAR_GET(keybind_a), VK::kXInputPadA);
