@@ -54,6 +54,10 @@ void SetSettingsOverlayCvarLabels(OverlayCvarLabeler labeler);
 // label, TableNextColumn + the widget.
 void SetSettingsOverlayDisplayRows(std::function<void()> draw);
 
+// Called after "Reset all to defaults" has reset the cvars, so the app can put
+// the settings behind its own rows back to their defaults too.
+void SetSettingsOverlayResetHandler(std::function<void()> on_reset);
+
 class SettingsDialog : public ImGuiDialog {
  public:
   // config_path: where "Save to config" writes (e.g. exe_dir / "app.toml")

@@ -70,6 +70,7 @@ rex::ui::OverlayCvarFilter g_hidden_filter;
 rex::ui::OverlayCvarFilter g_advanced_filter;
 rex::ui::OverlayCvarLabeler g_labeler;
 std::function<void()> g_display_rows;
+std::function<void()> g_reset_handler;
 
 bool IsHiddenByApp(std::string_view name) {
   return g_hidden_filter && g_hidden_filter(name);
@@ -583,6 +584,10 @@ void SetSettingsOverlayDisplayRows(std::function<void()> draw) {
   g_display_rows = std::move(draw);
 }
 
+void SetSettingsOverlayResetHandler(std::function<void()> on_reset) {
+  g_reset_handler = std::move(on_reset);
+}
+
 void SettingsDialog::OnDraw(ImGuiIO& io) {
   auto& registry = rex::cvar::GetRegistry();
   const bool show_advanced = REXCVAR_QUERY(bool, settings_show_advanced);
@@ -804,6 +809,8 @@ void SettingsDialog::OnDraw(ImGuiIO& io) {
     } else {
       rex::cvar::ResetAllToDefaults();
     }
+    if (g_reset_handler)
+      g_reset_handler();
   }
   if (ImGui::IsItemHovered())
     ImGui::SetTooltip("Reset every setting to its default (cannot be undone)");
