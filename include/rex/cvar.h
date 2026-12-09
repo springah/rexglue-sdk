@@ -222,6 +222,11 @@ std::vector<std::string> GetPendingRestartFlags();
 // start-up ends (the title launches); without that call, the first
 // GetPendingRestartFlags does it.
 void ClearPendingRestartFlags();
+// Replaces a cvar's default with the app's own starting value for it (its own
+// default key binds, say). A cvar that still holds the old default takes the
+// new one, and "reset to defaults" returns to it from then on. Call before the
+// config file is read. False when there is no such cvar.
+bool SetDefault(std::string_view name, std::string_view value);
 void ResetToDefault(std::string_view name);
 void ResetAllToDefaults();
 bool HasNonDefaultValue(std::string_view name);

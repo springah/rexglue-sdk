@@ -478,6 +478,21 @@ void ClearPendingRestartFlags() {
   TakeRestartBaseline();
 }
 
+bool SetDefault(std::string_view name, std::string_view value) {
+  std::lock_guard lock(GetRegistryMutex());
+  auto it = GetRegistryIndex().find(std::string(name));
+  if (it == GetRegistryIndex().end()) {
+    return false;
+  }
+  auto& entry = GetRegistryStorage()[it->second];
+  const bool at_default = entry.getter() == entry.default_value;
+  entry.default_value = std::string(value);
+  if (at_default) {
+    entry.setter(entry.default_value);
+  }
+  return true;
+}
+
 void ResetToDefault(std::string_view name) {
   std::lock_guard lock(GetRegistryMutex());
   auto it = GetRegistryIndex().find(std::string(name));
