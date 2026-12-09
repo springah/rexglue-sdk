@@ -633,7 +633,16 @@ std::function<void(PathConfig)> ReXApp::MakeResumeCallback() {
 }
 
 void ReXApp::OnKeyDown(ui::KeyEvent& e) {
-  rex::ui::ProcessKeyEvent(e);
+  const bool bound = rex::ui::ProcessKeyEvent(e);
+  // The second step of the key trail in the log (the first is LogKeyArrival in
+  // windowed_app_context_sdl.cpp): a function key that reached the window loop
+  // but not this line was taken by an input listener in front of the app.
+  const auto vk = static_cast<uint32_t>(e.virtual_key());
+  const auto f1 = static_cast<uint32_t>(ui::VirtualKey::kF1);
+  if (!e.prev_state() && vk >= f1 && vk <= static_cast<uint32_t>(ui::VirtualKey::kF12)) {
+    REXLOG_WARN("input: F{} reached the key binds ({})", vk - f1 + 1,
+                bound ? "a bind ran" : "nothing is bound to it");
+  }
 }
 
 void ReXApp::OnClosing(ui::UIEvent& e) {

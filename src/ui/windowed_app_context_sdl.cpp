@@ -21,6 +21,31 @@
 
 namespace rex::ui {
 
+namespace {
+
+// Where a key press got to, for the log: a player reported that F4 "did
+// nothing" and the log could not say whether the key was ever delivered. One
+// line for the first key press of the run and one per press of a function key
+// (the keys the binds use); no other key is ever named. ReXApp::OnKeyDown
+// writes the next step, "reached the key binds".
+void LogKeyArrival(const SDL_Event& event, bool has_window) {
+  static bool first_seen = false;
+  const char* where = has_window ? "a window of this app" : "no window of this app: dropped";
+  if (!first_seen) {
+    first_seen = true;
+    REXLOG_WARN("input: first key press reached the window loop (window id {}, {})",
+                event.key.windowID, where);
+  }
+  const SDL_Scancode code = event.key.scancode;
+  if (code >= SDL_SCANCODE_F1 && code <= SDL_SCANCODE_F12) {
+    REXLOG_WARN("input: F{} down reached the window loop (window id {}, {})",
+                static_cast<int>(code) - static_cast<int>(SDL_SCANCODE_F1) + 1, event.key.windowID,
+                where);
+  }
+}
+
+}  // namespace
+
 SDLWindowedAppContext::~SDLWindowedAppContext() {
   // Execute leftover pending functions before the loop machinery goes away,
   // mirroring the shutdown contract documented in WindowedAppContext.
@@ -96,7 +121,11 @@ void SDLWindowedAppContext::ProcessEvent(SDL_Event& event) {
   switch (event.type) {
     case SDL_EVENT_KEY_DOWN:
     case SDL_EVENT_KEY_UP: {
-      if (WindowSDL* window = GetWindow(event.key.windowID)) {
+      WindowSDL* window = GetWindow(event.key.windowID);
+      if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat) {
+        LogKeyArrival(event, window != nullptr);
+      }
+      if (window) {
         window->HandleKeyEvent(event);
       }
       break;
