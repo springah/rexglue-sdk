@@ -230,11 +230,53 @@ uint32_t WindowSDL::GetLatestDpiImpl() const {
   return uint32_t(scale * float(GetMediumDpi()) + 0.5f);
 }
 
+// Leaving fullscreen puts the window back at its windowed size. When that size
+// is the monitor's own (a config written for fullscreen: 3440x1440 on a
+// 3440x1440 screen) the window comes back with its inside covering the whole
+// screen and its title bar off the top. That looks exactly like fullscreen, so
+// the fullscreen key seems to do nothing, and the window cannot be grabbed.
+// Such a window gets the same shape at four fifths of the largest size that
+// fits the desktop's usable area, centred. A window that fits is left alone.
+static void FitWindowToDesktop(SDL_Window* window) {
+  SDL_SyncWindow(window);  // the size read below must be the windowed one
+  if (SDL_GetWindowFlags(window) &
+      (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MAXIMIZED | SDL_WINDOW_MINIMIZED)) {
+    return;
+  }
+  SDL_DisplayID display = SDL_GetDisplayForWindow(window);
+  SDL_Rect usable{};
+  int width = 0;
+  int height = 0;
+  if (!display || !SDL_GetDisplayUsableBounds(display, &usable) ||
+      !SDL_GetWindowSize(window, &width, &height) || width <= 0 || height <= 0) {
+    return;
+  }
+  int top = 0, left = 0, bottom = 0, right = 0;
+  SDL_GetWindowBordersSize(window, &top, &left, &bottom, &right);  // zeros when unknown
+  const int room_width = usable.w - left - right;
+  const int room_height = usable.h - top - bottom;
+  if (room_width <= 0 || room_height <= 0 || (width <= room_width && height <= room_height)) {
+    return;
+  }
+  const double fit =
+      std::min(double(room_width) / double(width), double(room_height) / double(height)) * 0.8;
+  const int new_width = std::max(320, int(double(width) * fit));
+  const int new_height = std::max(180, int(double(height) * fit));
+  REXLOG_INFO("window: {}x{} does not fit the desktop ({}x{} usable), leaving fullscreen at {}x{}",
+              width, height, usable.w, usable.h, new_width, new_height);
+  SDL_SetWindowSize(window, new_width, new_height);
+  SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED_DISPLAY(display),
+                        SDL_WINDOWPOS_CENTERED_DISPLAY(display));
+}
+
 void WindowSDL::ApplyNewFullscreen() {
   if (!sdl_window_) {
     return;
   }
   SDL_SetWindowFullscreen(sdl_window_, IsFullscreen());
+  if (!IsFullscreen()) {
+    FitWindowToDesktop(sdl_window_);
+  }
 }
 
 void WindowSDL::ApplyNewTitle() {
