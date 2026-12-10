@@ -35,6 +35,14 @@ class InputDriver {
   virtual X_RESULT GetCapabilities(uint32_t user_index, uint32_t flags,
                                    X_INPUT_CAPABILITIES* out_caps) = 0;
   virtual X_RESULT GetState(uint32_t user_index, X_INPUT_STATE* out_state) = 0;
+  // What is held on the device right now, whether or not the title is allowed
+  // to see it (the callbacks below), and without touching what the title sees
+  // next (packet numbers). For the app's own shortcuts, such as a button chord
+  // that opens and closes an overlay which has taken the gamepads. A driver
+  // that never hides anything answers with GetState.
+  virtual X_RESULT GetRawState(uint32_t user_index, X_INPUT_STATE* out_state) {
+    return GetState(user_index, out_state);
+  }
   virtual X_RESULT SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration) = 0;
   virtual X_RESULT GetKeystroke(uint32_t user_index, uint32_t flags,
                                 X_INPUT_KEYSTROKE* out_keystroke) = 0;
@@ -70,6 +78,19 @@ class InputDriver {
     is_active_callback_ = is_active_callback;
   }
 
+  // True from the callback while something that is not the title is using the
+  // gamepads (a dialog navigated with the pad, ImGuiDrawer::HasGamepadNavigation):
+  // a driver that reads gamepads then answers the title as when it is not
+  // active. The keyboard and mouse driver is not asked, so the keyboard keeps
+  // playing. Called from the threads the title reads its input on.
+  void set_gamepads_claimed_callback(std::function<bool()> gamepads_claimed_callback) {
+    gamepads_claimed_callback_ = gamepads_claimed_callback;
+  }
+
+  // Whether this driver's buttons and sticks come from gamepads (as opposed to
+  // the keyboard and mouse).
+  virtual bool ReadsGamepads() const { return true; }
+
  protected:
   explicit InputDriver(rex::ui::Window* window, size_t window_z_order)
       : window_(window), window_z_order_(window_z_order) {}
@@ -77,12 +98,23 @@ class InputDriver {
   rex::ui::Window* window() const { return window_; }
   size_t window_z_order() const { return window_z_order_; }
 
-  bool is_active() const { return !is_active_callback_ || is_active_callback_(); }
+  // Whether something that is not the title has this driver's gamepads now.
+  bool gamepads_claimed() const {
+    return gamepads_claimed_callback_ && ReadsGamepads() && gamepads_claimed_callback_();
+  }
+
+  bool is_active() const {
+    if (is_active_callback_ && !is_active_callback_()) {
+      return false;
+    }
+    return !gamepads_claimed();
+  }
 
  private:
   rex::ui::Window* window_;
   size_t window_z_order_;
   std::function<bool()> is_active_callback_ = nullptr;
+  std::function<bool()> gamepads_claimed_callback_ = nullptr;
 };
 
 }  // namespace rex::input

@@ -45,10 +45,15 @@ class ImGuiDrawer : public WindowInputListener, public UIDrawer {
 
   ImGuiIO& GetIO();
   bool HasDialogs() const { return !dialogs_.empty(); }
-  // A dialog that wants gamepad navigation is up (ImGuiDialog::WantsGamepadNavigation): it owns the
-  // input. Safe from any thread (the input drivers ask from guest threads): a flag the UI thread
-  // keeps.
+  // A dialog that wants gamepad AND keyboard navigation is up (ImGuiDialog::WantsGamepadNavigation
+  // with WantsKeyboardNavigation, the default): it owns all the input. Safe from any thread (the
+  // input drivers ask from guest threads): a flag the UI thread keeps.
   bool HasNavigationDialog() const { return navigation_dialog_up_.load(std::memory_order_relaxed); }
+  // A dialog that wants gamepad navigation is up, with or without the keyboard: the gamepads are
+  // the dialog's, not the guest's. Safe from any thread, as above.
+  bool HasGamepadNavigation() const {
+    return gamepad_navigation_up_.load(std::memory_order_relaxed);
+  }
 
   Window* window() const { return window_; }
 
@@ -98,7 +103,10 @@ class ImGuiDrawer : public WindowInputListener, public UIDrawer {
   // subsystem is held open here and every pad's buttons and left stick are fed to ImGui as
   // ImGuiKey_Gamepad* events, once per frame. Released (the subsystem's reference dropped) as soon
   // as no such dialog remains, so a later SDL input driver sees its own GAMEPAD_ADDED events. A
-  // button held when navigation starts is ignored until it is released.
+  // button held when navigation starts is ignored until it is released. ImGui's keyboard
+  // navigation is on only while one of those dialogs wants the keyboard too, and the left stick
+  // is the D-pad while one of them asks for that (ImGuiDialog::WantsKeyboardNavigation,
+  // GamepadStickMovesCursor). A test run's scripted pad (rex/input/pad_script.h) counts as a pad.
   void UpdateGamepadNavigation();
   void ReleaseGamepadNavigation();
 
@@ -137,6 +145,7 @@ class ImGuiDrawer : public WindowInputListener, public UIDrawer {
   uint64_t last_frame_time_ticks_;
 
   std::atomic<bool> navigation_dialog_up_{false};
+  std::atomic<bool> gamepad_navigation_up_{false};
   bool gamepad_nav_active_ = false;
   bool gamepad_subsystem_held_ = false;
   std::vector<void*> nav_gamepads_;  // SDL_Gamepad*

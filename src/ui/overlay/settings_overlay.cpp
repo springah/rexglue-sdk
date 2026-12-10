@@ -15,6 +15,7 @@
 #include <rex/ui/keybinds.h>
 #include <rex/ui/window.h>
 #include <imgui.h>
+#include <imgui_internal.h>  // FocusItem, the last item's flags, the gamepad key range
 
 #include <algorithm>
 #include <cctype>
@@ -71,6 +72,34 @@ rex::ui::OverlayCvarFilter g_advanced_filter;
 rex::ui::OverlayCvarLabeler g_labeler;
 std::function<void()> g_display_rows;
 std::function<void()> g_reset_handler;
+rex::ui::OverlayKeybindSharing g_keybind_sharing;
+
+// The key names of a bind's value ("Up, W" -> Up and W), without the spaces
+// around them.
+std::vector<std::string_view> BindKeys(std::string_view value) {
+  std::vector<std::string_view> keys;
+  while (!value.empty()) {
+    const size_t comma = value.find(',');
+    std::string_view key = value.substr(0, comma);
+    value = comma == std::string_view::npos ? std::string_view{} : value.substr(comma + 1);
+    while (!key.empty() && key.front() == ' ') {
+      key.remove_prefix(1);
+    }
+    while (!key.empty() && key.back() == ' ') {
+      key.remove_suffix(1);
+    }
+    if (!key.empty()) {
+      keys.push_back(key);
+    }
+  }
+  return keys;
+}
+
+// The app said this pair of binds shares keys on purpose.
+bool MaySharePair(std::string_view bind_a, std::string_view bind_b) {
+  return g_keybind_sharing &&
+         (g_keybind_sharing(bind_a, bind_b) || g_keybind_sharing(bind_b, bind_a));
+}
 
 bool IsHiddenByApp(std::string_view name) {
   return g_hidden_filter && g_hidden_filter(name);
@@ -99,6 +128,38 @@ SettingsDialog::SettingsDialog(ImGuiDrawer* imgui_drawer, std::filesystem::path 
     : ImGuiDialog(imgui_drawer), config_path_(std::move(config_path)) {}
 
 SettingsDialog::~SettingsDialog() {}
+
+bool SettingsDialog::TakePaneFocusRequest(int pane) {
+  if (pane_request_ != pane)
+    return false;
+  pane_request_ = -1;
+  return true;
+}
+
+void SettingsDialog::FocusLastItem() {
+  // Focus only: nothing is activated, and the item is scrolled into view. Set at once, as a
+  // click sets it, not asked for with ImGui::FocusItem(): that is a request for the next frame,
+  // and ImGui drops it when the item that has the cursor now is drawn later in this frame in a
+  // sibling pane (from the settings back to the category tree).
+  ImGuiContext& g = *ImGui::GetCurrentContext();
+  if (g.LastItemData.ID == 0)
+    return;
+  ImGui::SetFocusID(g.LastItemData.ID, g.CurrentWindow);
+  ImGui::ScrollToItem(ImGuiScrollFlags_None);
+  ImGui::SetNavCursorVisible(true);
+}
+
+void SettingsDialog::FocusLastItemIfPaneRequested(int pane) {
+  if (pane_request_ != pane)
+    return;
+  // Text, a group and a greyed-out widget cannot hold the cursor: the next row
+  // gets the request.
+  const ImGuiContext& g = *ImGui::GetCurrentContext();
+  if (g.LastItemData.ID == 0 || (g.LastItemData.ItemFlags & ImGuiItemFlags_Disabled) != 0)
+    return;
+  pane_request_ = -1;
+  FocusLastItem();
+}
 
 static ImVec4 LifecycleColor(rex::cvar::Lifecycle lc) {
   switch (lc) {
@@ -274,6 +335,8 @@ void SettingsDialog::DrawDisplaySection() {
       }
       rex::cvar::SetFlagByName("fullscreen", fullscreen ? "true" : "false");
     }
+    // Where the gamepad's cursor lands in this pane.
+    FocusLastItemIfPaneRequested(kPaneSettings);
     std::string bind = rex::cvar::Query<std::string>("bind_fullscreen");
     if (!bind.empty()) {
       ImGui::SameLine();
@@ -466,11 +529,19 @@ void SettingsDialog::DrawKeybindRow(const rex::cvar::FlagEntry& entry) {
 
   // Refuse keys already bound to another action so two actions can never share a
   // key via capture. The rejected key's owner is reported and capture stays active.
+  // A bind may hold several keys ("Up, W"): any one of them counts. A pair of
+  // binds the app says may share (SetSettingsOverlayKeybindSharing) is let through.
   auto conflicting_bind = [&](const std::string& key_name) -> std::string {
     for (auto& other : registry) {
-      if (IsKeybindCategory(other.category) && other.name != entry.name &&
-          other.getter() == key_name) {
-        return other.description.empty() ? other.name : other.description;
+      if (!IsKeybindCategory(other.category) || other.name == entry.name ||
+          MaySharePair(entry.name, other.name)) {
+        continue;
+      }
+      const std::string other_value = other.getter();
+      for (std::string_view key : BindKeys(other_value)) {
+        if (key == key_name) {
+          return other.description.empty() ? other.name : other.description;
+        }
       }
     }
     return {};
@@ -489,13 +560,18 @@ void SettingsDialog::DrawKeybindRow(const rex::cvar::FlagEntry& entry) {
       capture_conflict_.clear();
     };
 
-    if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+    // A key is bound from the keyboard (or the mouse). On a gamepad B gives up,
+    // like Escape, and no other pad button counts as a key.
+    if (ImGui::IsKeyPressed(ImGuiKey_Escape) ||
+        ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)) {
       capturing_bind_name_.clear();
       capture_conflict_.clear();
     } else {
       for (int k = ImGuiKey_NamedKey_BEGIN; k < ImGuiKey_NamedKey_END; ++k) {
         auto imgui_key = static_cast<ImGuiKey>(k);
         if (imgui_key == ImGuiKey_Escape)
+          continue;
+        if (k >= ImGuiKey_Gamepad_BEGIN && k < ImGuiKey_Gamepad_END)
           continue;
         if (ImGui::IsKeyPressed(imgui_key)) {
           auto vk = ImGuiKeyToVirtualKey(imgui_key);
@@ -537,17 +613,35 @@ void SettingsDialog::DrawKeybindRow(const rex::cvar::FlagEntry& entry) {
     }
 
     if (!current_val.empty()) {
+      // Marked when another bind holds one of this bind's keys, unless the app
+      // says that pair shares keys on purpose.
+      const std::vector<std::string_view> own_keys = BindKeys(current_val);
       int conflict_count = 0;
+      std::string shared_key;
       for (auto& other : registry) {
-        if (IsKeybindCategory(other.category) && other.name != entry.name &&
-            other.getter() == current_val)
+        if (!IsKeybindCategory(other.category) || other.name == entry.name ||
+            MaySharePair(entry.name, other.name)) {
+          continue;
+        }
+        const std::string other_value = other.getter();
+        bool clash = false;
+        for (std::string_view key : BindKeys(other_value)) {
+          if (std::find(own_keys.begin(), own_keys.end(), key) != own_keys.end()) {
+            clash = true;
+            if (shared_key.empty()) {
+              shared_key = std::string(key);
+            }
+          }
+        }
+        if (clash) {
           conflict_count++;
+        }
       }
       if (conflict_count > 0) {
         ImGui::SameLine();
         ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.2f, 1.0f), "(!)");
         if (ImGui::IsItemHovered())
-          ImGui::SetTooltip("Key '%s' is also bound to %d other action(s)", current_val.c_str(),
+          ImGui::SetTooltip("Key '%s' is also bound to %d other action(s)", shared_key.c_str(),
                             conflict_count);
       }
     }
@@ -586,6 +680,10 @@ void SetSettingsOverlayDisplayRows(std::function<void()> draw) {
 
 void SetSettingsOverlayResetHandler(std::function<void()> on_reset) {
   g_reset_handler = std::move(on_reset);
+}
+
+void SetSettingsOverlayKeybindSharing(OverlayKeybindSharing may_share) {
+  g_keybind_sharing = std::move(may_share);
 }
 
 void SettingsDialog::OnDraw(ImGuiIO& io) {
@@ -633,6 +731,49 @@ void SettingsDialog::OnDraw(ImGuiIO& io) {
 
   const std::string search(search_buf_);
   const bool searching = !search.empty();
+
+  // Gamepad: LB / RB step from pane to pane, B closes once there is nothing
+  // left to back out of. (Moving, activating and backing out of a drop-down or
+  // a text box are ImGui's own navigation, fed by the drawer.)
+  const bool pad = (io.ConfigFlags & ImGuiConfigFlags_NavEnableGamepad) != 0 &&
+                   (io.BackendFlags & ImGuiBackendFlags_HasGamepad) != 0;
+  if (focused_pane_ != focused_pane_seen_) {
+    focused_pane_seen_ = focused_pane_;
+    cycle_pane_ = focused_pane_;
+  }
+  pane_request_ = -1;  // a request no pane could take last frame is dropped
+  if (pad) {
+    // The cursor starts on the settings, not on the search box: from the second
+    // frame, once ImGui has given the new window its own first focus.
+    if (frames_drawn_ == 1)
+      pane_request_ = kPaneSettings;
+    if (!back_is_taken_) {
+      const int step = (ImGui::IsKeyPressed(ImGuiKey_GamepadR1, false) ? 1 : 0) -
+                       (ImGui::IsKeyPressed(ImGuiKey_GamepadL1, false) ? 1 : 0);
+      if (step != 0) {
+        const int panes = kPaneCount + extra_panes_;
+        int next = cycle_pane_;
+        do {
+          next = (next + step + panes) % panes;
+        } while (next == kPaneCategories && searching);  // the tree is greyed out then
+        pane_request_ = cycle_pane_ = next;
+      }
+      // Right from the category tree goes to that category's settings. (ImGui's own move only
+      // crosses to the other pane when a row there happens to be level with the tree item. On a
+      // folded node Right unfolds it instead.)
+      if (step == 0 && focused_pane_ == kPaneCategories && !tree_focus_closed_node_ &&
+          ImGui::IsKeyPressed(ImGuiKey_GamepadDpadRight, false)) {
+        pane_request_ = cycle_pane_ = kPaneSettings;
+      }
+      if (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) && !OnGamepadBack() &&
+          close_handler_) {
+        close_handler_();
+      }
+    }
+  }
+  if (frames_drawn_ < 2)
+    ++frames_drawn_;
+
   // With an app font (SetSettingsOverlayFontPicker) the layout unit follows the
   // font's size (what overlay_scale is for the 10 px base font), so the window,
   // panel and indents keep their proportions. The font is pushed, not applied
@@ -687,13 +828,37 @@ void SettingsDialog::OnDraw(ImGuiIO& io) {
   const std::vector<std::string> pending = rex::cvar::GetPendingRestartFlags();
   const ImGuiStyle& style = ImGui::GetStyle();
   const float footer = style.ItemSpacing.y + ImGui::GetFrameHeightWithSpacing() +
-                       (pending.empty() ? 0.0f : ImGui::GetTextLineHeightWithSpacing());
+                       (pending.empty() ? 0.0f : ImGui::GetTextLineHeightWithSpacing()) +
+                       (pad ? ImGui::GetTextLineHeightWithSpacing() : 0.0f);
 
   // Left: category tree (disabled while searching, since search spans all cats).
+  // Both panes are "flattened" for navigation: the gamepad's cursor crosses
+  // from one to the other and to the rows above and below them.
   const float panel_width = 160.0f * scale;
-  ImGui::BeginChild("##cats", ImVec2(panel_width, -footer), true);
+  ImGui::BeginChild("##cats", ImVec2(panel_width, -footer),
+                    ImGuiChildFlags_Borders | ImGuiChildFlags_NavFlattened);
+  if (ImGui::IsWindowFocused())
+    focused_pane_ = kPaneCategories;
   if (searching)
     ImGui::BeginDisabled();
+  // The gamepad's cursor selects as it moves, so the settings pane shows the
+  // category it is on (what a click does with the mouse). Only when it arrives
+  // on an item, not for as long as it rests there.
+  ImGuiID tree_focus = 0;
+  auto follow_cursor = [&](const std::string& path, bool selectable, bool closed_node) {
+    if (!ImGui::IsItemFocused())
+      return;
+    tree_focus = ImGui::GetItemID();
+    tree_focus_closed_node_ = closed_node;
+    if (selectable && tree_focus != tree_focus_seen_)
+      selected_category_ = path;
+  };
+  // LB / RB into this pane puts the cursor on the selected category.
+  bool selected_drawn = false;
+  auto selected_item = [&] {
+    selected_drawn = true;
+    FocusLastItemIfPaneRequested(kPaneCategories);
+  };
   std::function<void(const std::map<std::string, CatNode>&, int)> draw_tree;
   draw_tree = [&](const std::map<std::string, CatNode>& nodes, int depth) {
     for (auto& [key, node] : nodes) {
@@ -703,15 +868,22 @@ void SettingsDialog::OnDraw(ImGuiIO& io) {
           ImGui::Indent(8.0f * scale);
         if (ImGui::Selectable(node.label.c_str(), selected))
           selected_category_ = node.full_path;
+        if (selected)
+          selected_item();
+        follow_cursor(node.full_path, true, false);
         if (depth > 0)
           ImGui::Unindent(8.0f * scale);
       } else {
         ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_DefaultOpen | ImGuiTreeNodeFlags_OpenOnArrow;
-        if (node.has_direct_entries && selected_category_ == node.full_path)
+        const bool selected = node.has_direct_entries && selected_category_ == node.full_path;
+        if (selected)
           flags |= ImGuiTreeNodeFlags_Selected;
         bool open = ImGui::TreeNodeEx(node.label.c_str(), flags);
         if (ImGui::IsItemClicked() && node.has_direct_entries)
           selected_category_ = node.full_path;
+        if (selected)
+          selected_item();
+        follow_cursor(node.full_path, node.has_direct_entries, !open);
         if (open) {
           draw_tree(node.children, depth + 1);
           ImGui::TreePop();
@@ -727,10 +899,19 @@ void SettingsDialog::OnDraw(ImGuiIO& io) {
   bool root_open = ImGui::TreeNodeEx(root_label.c_str(), root_flags);
   if (ImGui::IsItemClicked())
     selected_category_.clear();
+  // (Also where the cursor lands when the selected category's own item is
+  // folded away.)
+  if (selected_category_.empty())
+    selected_item();
+  else if (!selected_item_drawn_)
+    FocusLastItemIfPaneRequested(kPaneCategories);
+  follow_cursor(std::string(), true, !root_open);
   if (root_open) {
     draw_tree(tree, 1);
     ImGui::TreePop();
   }
+  selected_item_drawn_ = selected_drawn;
+  tree_focus_seen_ = tree_focus;
   if (searching)
     ImGui::EndDisabled();
   ImGui::EndChild();
@@ -763,7 +944,9 @@ void SettingsDialog::OnDraw(ImGuiIO& io) {
   };
 
   // Right: the settings list (Display quick-section at root, then the table).
-  ImGui::BeginChild("##cvars", ImVec2(0, -footer), false);
+  ImGui::BeginChild("##cvars", ImVec2(0, -footer), ImGuiChildFlags_NavFlattened);
+  if (ImGui::IsWindowFocused())
+    focused_pane_ = kPaneSettings;
   if (!searching && selected_category_.empty())
     DrawDisplaySection();
 
@@ -785,12 +968,17 @@ void SettingsDialog::OnDraw(ImGuiIO& io) {
         DrawKeybindRow(entry);
       else
         DrawCvarRow(entry);
+      // (The first row whose last widget can hold the cursor, when the Display
+      // section is not above the list.)
+      FocusLastItemIfPaneRequested(kPaneSettings);
     }
     ImGui::EndTable();
   }
   ImGui::EndChild();
 
   // Bottom bar: Save / Reset-all, the config filename, and a restart hint.
+  if (ImGui::IsWindowFocused())
+    focused_pane_ = kPaneButtons;
   ImGui::Separator();
   if (ImGui::Button("Save to config")) {
     if (save_handler_)
@@ -798,6 +986,7 @@ void SettingsDialog::OnDraw(ImGuiIO& io) {
     else
       rex::cvar::SaveConfig(config_path_);
   }
+  FocusLastItemIfPaneRequested(kPaneButtons);
   ImGui::SameLine();
   if (ImGui::Button("Reset all to defaults")) {
     // The cvars the app hid keep their values: the player cannot see them reset.
@@ -820,6 +1009,14 @@ void SettingsDialog::OnDraw(ImGuiIO& io) {
     ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.3f, 1.0f),
                        "%zu change(s) need a restart to take effect", pending.size());
   }
+  if (pad) {
+    ImGui::TextDisabled(
+        "Pad: D-pad or stick moves  |  A changes  |  B back, then closes  |  LB / RB next pane");
+  }
+
+  // B on the pad belongs to whatever is open or active now, at the next frame.
+  back_is_taken_ = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup) || ImGui::IsAnyItemActive() ||
+                   !capturing_bind_name_.empty();
 
   ImGui::End();
   if (font)

@@ -40,6 +40,7 @@ class SDLInputDriver final : public InputDriver, public rex::ui::WindowListener 
   X_RESULT GetCapabilities(uint32_t user_index, uint32_t flags,
                            X_INPUT_CAPABILITIES* out_caps) override;
   X_RESULT GetState(uint32_t user_index, X_INPUT_STATE* out_state) override;
+  X_RESULT GetRawState(uint32_t user_index, X_INPUT_STATE* out_state) override;
   X_RESULT SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration) override;
   X_RESULT GetKeystroke(uint32_t user_index, uint32_t flags,
                         X_INPUT_KEYSTROKE* out_keystroke) override;
@@ -96,6 +97,19 @@ class SDLInputDriver final : public InputDriver, public rex::ui::WindowListener 
   bool TestSDLVersion() const;
   void UpdateXCapabilities(ControllerState& state);
   void QueueControllerUpdate();
+  // Player `user_index` has buttons that are not a gamepad's: the steering
+  // wheel's, or a test run's scripted pad (rex/input/pad_script.h).
+  bool HasExtraButtons(uint32_t user_index) const;
+  // The buttons the title sees for the user: the gamepad's, the wheel's and the
+  // script's, none while the caller is not allowed to see the pad, and without
+  // the ones that were already held when a dialog that had claimed the gamepads
+  // gave them back (the press that closed it is not also a press in the title).
+  // Only the claim does that: the active callback may answer differently on
+  // different threads (a title thread and a dialog polling in turns), and a
+  // latch on it would hide every button from both. Call with controllers_mutex_
+  // held.
+  uint16_t TitleButtonsLocked(uint32_t user_index, const ControllerState* controller,
+                              bool is_active);
 
   rex::ui::Window* attached_window_ = nullptr;
   bool sdl_events_initialized_;
@@ -111,10 +125,17 @@ class SDLInputDriver final : public InputDriver, public rex::ui::WindowListener 
   // A steering wheel, when there is one: player 1's, beside (not in) the
   // gamepad slots. Guarded by controllers_mutex_.
   SDLWheel wheel_;
-  // What GetState last reported for the wheel's buttons, and the packet number
-  // of a player 1 who has a wheel and no gamepad.
-  uint16_t wheel_buttons_reported_ = 0;
+  // The packet number of a player 1 who has a wheel (or a scripted pad) and no
+  // gamepad.
   uint32_t wheel_packet_number_ = 1;
+
+  // Per user, for TitleButtonsLocked: whether the gamepads were claimed at the
+  // last read, the buttons still held from before they were given back, and the
+  // buttons GetState last reported (with a scripted pad's stick directions in
+  // the bits above them).
+  std::array<bool, HID_SDL_USER_COUNT> was_claimed_ = {};
+  std::array<uint16_t, HID_SDL_USER_COUNT> held_at_resume_ = {};
+  std::array<uint32_t, HID_SDL_USER_COUNT> buttons_reported_ = {};
 };
 
 }  // namespace rex::input::sdl

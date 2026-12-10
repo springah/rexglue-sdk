@@ -365,6 +365,10 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
         const auto& io = imgui_drawer_->GetIO();
         return !io.WantCaptureMouse && !io.WantCaptureKeyboard;
       });
+      // A dialog navigated with the gamepad alone (the settings overlay) takes the gamepads and
+      // leaves the keyboard to the title.
+      input_sys->SetGamepadsClaimedCallback(
+          [this]() { return imgui_drawer_->HasGamepadNavigation(); });
     }
   }
 
@@ -527,6 +531,9 @@ void ReXApp::SetupOverlays(rex::ui::Presenter* presenter, rex::ui::ImmediateDraw
         if (!OnSaveSettings())
           rex::cvar::SaveConfig(config_path_);
       });
+      // B on a gamepad closes it: after the frame that is being drawn.
+      settings_overlay_->SetCloseHandler(
+          [this] { app_context().CallInUIThreadDeferred([this] { settings_overlay_.reset(); }); });
     }
   });
   rex::ui::RegisterBind("bind_achievements", "F7", "Toggle achievements overlay", [this] {

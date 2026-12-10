@@ -45,6 +45,18 @@ class ImGuiDialog {
   // drawer asks every frame.
   virtual bool WantsGamepadNavigation() const { return false; }
 
+  // For a dialog with gamepad navigation: whether it is navigated with the keyboard as well and
+  // owns ALL input, as described above (the default). A dialog that answers false takes only the
+  // gamepads: ImGui's keyboard navigation stays off, the keyboard and the mouse work on it as on
+  // a dialog without navigation, and the guest keeps the keyboard (only its gamepad drivers go
+  // quiet: ImGuiDrawer::HasGamepadNavigation, InputSystem::SetGamepadsClaimedCallback).
+  virtual bool WantsKeyboardNavigation() const { return WantsGamepadNavigation(); }
+
+  // For a dialog with gamepad navigation: the left stick moves the cursor like the D-pad. By
+  // default it is ImGui's own use of the stick, scrolling the focused window (what reaches text
+  // that has nothing to put the cursor on).
+  virtual bool GamepadStickMovesCursor() const { return false; }
+
  protected:
   ImGuiDialog(ImGuiDrawer* imgui_drawer);
 

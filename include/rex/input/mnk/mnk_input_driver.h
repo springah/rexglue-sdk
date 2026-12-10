@@ -39,6 +39,9 @@ class MnkInputDriver final : public InputDriver,
 
   void OnWindowAvailable(rex::ui::Window* window) override;
 
+  // Keys and the mouse: a dialog that takes the gamepads leaves these alone.
+  bool ReadsGamepads() const override { return false; }
+
   // WindowInputListener
   void OnKeyDown(rex::ui::KeyEvent& e) override;
   void OnKeyUp(rex::ui::KeyEvent& e) override;

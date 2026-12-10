@@ -18,6 +18,7 @@
 #include <rex/input/input_system.h>
 #include <rex/input/mnk/mnk_input_driver.h>
 #include <rex/input/nop/nop_input_driver.h>
+#include <rex/input/pad_script.h>
 #include <rex/input/sdl/sdl_input_driver.h>
 #include <rex/input/xinput/xinput_input_driver.h>
 #include <rex/logging.h>
@@ -83,20 +84,152 @@ X_RESULT InputSystem::GetCapabilities(uint32_t user_index, uint32_t flags,
   return any_connected ? X_ERROR_EMPTY : X_ERROR_DEVICE_NOT_CONNECTED;
 }
 
+void InputSystem::SetGamepadsClaimedCallback(std::function<bool()> callback) {
+  gamepads_claimed_ = callback;
+  for (auto& driver : drivers_) {
+    driver->set_gamepads_claimed_callback(callback);
+  }
+}
+
 X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
+  return MergeState(user_index, out_state, false);
+}
+
+void InputSystem::ReserveChord(uint16_t buttons, std::chrono::milliseconds hold_back) {
+  std::lock_guard<std::mutex> lock(chord_mutex_);
+  chord_buttons_ = buttons;
+  chord_hold_back_ = hold_back;
+  for (ChordUser& user : chord_users_) {
+    user = ChordUser{};
+  }
+}
+
+// See ReserveChord. `state` is what the title is about to be told; the chord's
+// buttons in it are replaced by what the title may see of them.
+void InputSystem::HoldBackChord(uint32_t user_index, X_INPUT_STATE* state) {
+  // A dialog has just taken the gamepads (the chord opened it, or a key did):
+  // the drivers answer "nothing held" from now on, which must not be read as
+  // "let go". A button that was still being held back is the app's, not a tap.
+  const bool claimed = gamepads_claimed_ && gamepads_claimed_();
+  std::lock_guard<std::mutex> lock(chord_mutex_);
+  if (chord_buttons_ == 0 || user_index >= 4) {
+    return;
+  }
+  ChordUser& user = chord_users_[user_index];
+  const uint16_t down = static_cast<uint16_t>(state->gamepad.buttons);
+  const bool chord_down = (down & chord_buttons_) == chord_buttons_;
+  const auto now = std::chrono::steady_clock::now();
+  const auto ms_since = [&now](std::chrono::steady_clock::time_point then) {
+    return std::chrono::duration<double, std::milli>(now - then).count();
+  };
+  // Only a test run's scripted pad makes the lone presses talk (the delay is
+  // measured from these lines); a kept chord is rare and always logged.
+  const bool verbose = PadScriptOn();
+  uint16_t shown = 0;
+  bool kept_now = false;
+  for (int bit = 0; bit < 16; ++bit) {
+    const uint16_t mask = static_cast<uint16_t>(1u << bit);
+    if ((chord_buttons_ & mask) == 0) {
+      continue;
+    }
+    ChordButton& b = user.button[bit];
+    const bool is_down = (down & mask) != 0;
+    switch (b.phase) {
+      case ChordPhase::kUp:
+        if (is_down) {
+          b.phase = ChordPhase::kPending;
+          b.since = now;
+          b.reads = 0;
+        }
+        break;
+      case ChordPhase::kPending:
+        ++b.reads;
+        if (claimed) {
+          b.phase = ChordPhase::kKept;
+        } else if (!is_down) {
+          // A tap shorter than the hold-back: the title gets it now, as long as it was.
+          b.phase = ChordPhase::kTap;
+          b.until =
+              now + std::max(now - b.since,
+                             std::chrono::steady_clock::duration(std::chrono::milliseconds(34)));
+          if (verbose) {
+            REXLOG_WARN(
+                "input: chord hold-back: user {} button {:04X} was tapped for {:.0f} ms; the title "
+                "sees it now",
+                user_index, mask, ms_since(b.since));
+          }
+        } else if (chord_down) {
+          b.phase = ChordPhase::kKept;
+          kept_now = true;
+        } else if (now - b.since >= chord_hold_back_) {
+          b.phase = ChordPhase::kPassing;
+          if (verbose) {
+            REXLOG_WARN(
+                "input: chord hold-back: user {} button {:04X} reaches the title {:.1f} ms ({} "
+                "reads) after it "
+                "was first read",
+                user_index, mask, ms_since(b.since), b.reads);
+          }
+        }
+        break;
+      case ChordPhase::kPassing:
+      case ChordPhase::kKept:
+        if (!is_down) {
+          b.phase = ChordPhase::kUp;
+        }
+        break;
+      case ChordPhase::kTap:
+        if (now >= b.until) {
+          b.phase = ChordPhase::kUp;
+        }
+        break;
+    }
+    if (b.phase == ChordPhase::kPassing || b.phase == ChordPhase::kTap) {
+      shown |= mask;
+    }
+  }
+  if (kept_now) {
+    // One line a chord: when the last of its buttons has been settled.
+    bool pending = false;
+    for (int bit = 0; bit < 16; ++bit) {
+      pending = pending || user.button[bit].phase == ChordPhase::kPending;
+    }
+    if (!pending) {
+      REXLOG_WARN(
+          "input: the reserved chord {:04X} was pressed (user {}); the title is not told of the "
+          "buttons that came with it",
+          chord_buttons_, user_index);
+    }
+  }
+  if (shown != user.shown) {
+    user.shown = shown;
+    ++user.changes;
+  }
+  state->gamepad.buttons = static_cast<uint16_t>((down & ~chord_buttons_) | shown);
+  state->packet_number = static_cast<uint32_t>(state->packet_number) + user.changes;
+}
+
+X_RESULT InputSystem::GetRawState(uint32_t user_index, X_INPUT_STATE* out_state) {
+  return MergeState(user_index, out_state, true);
+}
+
+X_RESULT InputSystem::MergeState(uint32_t user_index, X_INPUT_STATE* out_state, bool raw) {
   SCOPE_profile_cpu_f("hid");
 
   bool any_connected = false;
   bool first_result = true;
   X_INPUT_STATE merged = {};
+  uint32_t packet_sum = 0;
 
   for (auto& driver : drivers_) {
     X_INPUT_STATE state = {};
-    X_RESULT result = driver->GetState(user_index, &state);
+    X_RESULT result =
+        raw ? driver->GetRawState(user_index, &state) : driver->GetState(user_index, &state);
     if (result != X_ERROR_DEVICE_NOT_CONNECTED) {
       any_connected = true;
     }
     if (result == X_ERROR_SUCCESS) {
+      packet_sum += static_cast<uint32_t>(state.packet_number);
       if (first_result) {
         merged = state;
         first_result = false;
@@ -127,6 +260,20 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
 
   if (first_result) {
     return any_connected ? X_ERROR_EMPTY : X_ERROR_DEVICE_NOT_CONNECTED;
+  }
+
+  // A test run's scripted pad (rex/input/pad_script.h) is read with the window
+  // not in front. The keyboard driver's packet number then stands still and is
+  // usually the largest, so the largest number would hide the scripted pad's
+  // changes from a title that only looks at a state whose number changed. The
+  // sum moves with every driver.
+  if (PadScriptOn()) {
+    merged.packet_number = packet_sum;
+  }
+
+  // What the title sees of a chord the app keeps for itself (ReserveChord).
+  if (!raw) {
+    HoldBackChord(user_index, &merged);
   }
 
   if (out_state) {

@@ -18,6 +18,7 @@
 
 #include <rex/assert.h>
 #include <rex/chrono/clock.h>
+#include <rex/input/pad_script.h>
 #include <rex/logging.h>
 #include <rex/ui/imgui_dialog.h>
 #include <rex/ui/imgui_drawer.h>
@@ -700,20 +701,21 @@ namespace {
 struct NavButton {
   SDL_GamepadButton button;
   ImGuiKey key;
+  uint16_t xinput;  // the same button in XInput's bits, for a test run's scripted pad
 };
 constexpr NavButton kNavButtons[] = {
-    {SDL_GAMEPAD_BUTTON_SOUTH, ImGuiKey_GamepadFaceDown},  // A / Cross: activate
-    {SDL_GAMEPAD_BUTTON_EAST, ImGuiKey_GamepadFaceRight},  // B / Circle: cancel
-    {SDL_GAMEPAD_BUTTON_WEST, ImGuiKey_GamepadFaceLeft},   // X / Square
-    {SDL_GAMEPAD_BUTTON_NORTH, ImGuiKey_GamepadFaceUp},    // Y / Triangle
-    {SDL_GAMEPAD_BUTTON_DPAD_UP, ImGuiKey_GamepadDpadUp},
-    {SDL_GAMEPAD_BUTTON_DPAD_DOWN, ImGuiKey_GamepadDpadDown},
-    {SDL_GAMEPAD_BUTTON_DPAD_LEFT, ImGuiKey_GamepadDpadLeft},
-    {SDL_GAMEPAD_BUTTON_DPAD_RIGHT, ImGuiKey_GamepadDpadRight},
-    {SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, ImGuiKey_GamepadL1},
-    {SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, ImGuiKey_GamepadR1},
-    {SDL_GAMEPAD_BUTTON_START, ImGuiKey_GamepadStart},
-    {SDL_GAMEPAD_BUTTON_BACK, ImGuiKey_GamepadBack},
+    {SDL_GAMEPAD_BUTTON_SOUTH, ImGuiKey_GamepadFaceDown, 0x1000},  // A / Cross: activate
+    {SDL_GAMEPAD_BUTTON_EAST, ImGuiKey_GamepadFaceRight, 0x2000},  // B / Circle: cancel
+    {SDL_GAMEPAD_BUTTON_WEST, ImGuiKey_GamepadFaceLeft, 0x4000},   // X / Square
+    {SDL_GAMEPAD_BUTTON_NORTH, ImGuiKey_GamepadFaceUp, 0x8000},    // Y / Triangle
+    {SDL_GAMEPAD_BUTTON_DPAD_UP, ImGuiKey_GamepadDpadUp, 0x0001},
+    {SDL_GAMEPAD_BUTTON_DPAD_DOWN, ImGuiKey_GamepadDpadDown, 0x0002},
+    {SDL_GAMEPAD_BUTTON_DPAD_LEFT, ImGuiKey_GamepadDpadLeft, 0x0004},
+    {SDL_GAMEPAD_BUTTON_DPAD_RIGHT, ImGuiKey_GamepadDpadRight, 0x0008},
+    {SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, ImGuiKey_GamepadL1, 0x0100},
+    {SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, ImGuiKey_GamepadR1, 0x0200},
+    {SDL_GAMEPAD_BUTTON_START, ImGuiKey_GamepadStart, 0x0010},
+    {SDL_GAMEPAD_BUTTON_BACK, ImGuiKey_GamepadBack, 0x0020},
 };
 struct NavAxis {
   SDL_GamepadAxis axis;
@@ -731,6 +733,19 @@ constexpr NavAxis kNavAxes[] = {
 constexpr size_t kNavKeyCount = std::size(kNavButtons) + std::size(kNavAxes);
 static_assert(kNavKeyCount <= 64, "one bit per key");
 constexpr float kNavDeadZone = 0.25f;
+// The left stick as a D-pad (ImGuiDialog::GamepadStickMovesCursor): how far it has to be pushed,
+// and the D-pad entry of kNavButtons for each of the first four kNavAxes entries.
+constexpr float kNavStickAsDpad = 0.6f;
+constexpr size_t kNavDpadForStick[4] = {6, 7, 4, 5};
+static_assert(kNavAxes[0].key == ImGuiKey_GamepadLStickLeft &&
+                  kNavButtons[kNavDpadForStick[0]].key == ImGuiKey_GamepadDpadLeft &&
+                  kNavAxes[1].key == ImGuiKey_GamepadLStickRight &&
+                  kNavButtons[kNavDpadForStick[1]].key == ImGuiKey_GamepadDpadRight &&
+                  kNavAxes[2].key == ImGuiKey_GamepadLStickUp &&
+                  kNavButtons[kNavDpadForStick[2]].key == ImGuiKey_GamepadDpadUp &&
+                  kNavAxes[3].key == ImGuiKey_GamepadLStickDown &&
+                  kNavButtons[kNavDpadForStick[3]].key == ImGuiKey_GamepadDpadDown,
+              "the stick's directions and their D-pad buttons");
 
 ImGuiKey NavKey(size_t i) {
   return i < std::size(kNavButtons) ? kNavButtons[i].key : kNavAxes[i - std::size(kNavButtons)].key;
@@ -740,8 +755,14 @@ ImGuiKey NavKey(size_t i) {
 
 void ImGuiDrawer::UpdateGamepadNavigation() {
   bool want = false;
+  bool want_keyboard = false;
+  bool stick_moves = false;
   for (ImGuiDialog* d : dialogs_) {
-    want = want || d->WantsGamepadNavigation();
+    if (d->WantsGamepadNavigation()) {
+      want = true;
+      want_keyboard = want_keyboard || d->WantsKeyboardNavigation();
+      stick_moves = stick_moves || d->GamepadStickMovesCursor();
+    }
   }
   if (!want) {
     ReleaseGamepadNavigation();
@@ -750,8 +771,8 @@ void ImGuiDrawer::UpdateGamepadNavigation() {
   ImGuiIO& io = GetIO();
   if (!gamepad_nav_active_) {
     gamepad_nav_active_ = true;
-    navigation_dialog_up_.store(true, std::memory_order_relaxed);
-    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
+    gamepad_navigation_up_.store(true, std::memory_order_relaxed);
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
     nav_keys_down_ = 0;
     nav_keys_armed_ = 0;
     if (SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
@@ -761,35 +782,59 @@ void ImGuiDrawer::UpdateGamepadNavigation() {
                   SDL_GetError());
     }
   }
-  if (!gamepad_subsystem_held_) {
-    return;
+  // The keyboard half follows the dialogs that are up now: all the input is theirs only while one
+  // of them also wants the keyboard.
+  navigation_dialog_up_.store(want_keyboard, std::memory_order_relaxed);
+  if (want_keyboard) {
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+  } else {
+    io.ConfigFlags &= ~ImGuiConfigFlags_NavEnableKeyboard;
   }
-  SDL_UpdateGamepads();
-  // Open what is connected and not open yet; drop what went away.
-  int count = 0;
-  SDL_JoystickID* ids = SDL_GetGamepads(&count);
-  for (int i = 0; ids && i < count; ++i) {
-    bool have = false;
-    for (void* pad : nav_gamepads_) {
-      have = have || SDL_GetGamepadID(static_cast<SDL_Gamepad*>(pad)) == ids[i];
+  if (gamepad_subsystem_held_) {
+    SDL_UpdateGamepads();
+    // Open what is connected and not open yet; drop what went away.
+    int count = 0;
+    SDL_JoystickID* ids = SDL_GetGamepads(&count);
+    for (int i = 0; ids && i < count; ++i) {
+      bool have = false;
+      for (void* pad : nav_gamepads_) {
+        have = have || SDL_GetGamepadID(static_cast<SDL_Gamepad*>(pad)) == ids[i];
+      }
+      if (!have) {
+        if (SDL_Gamepad* pad = SDL_OpenGamepad(ids[i])) {
+          nav_gamepads_.push_back(pad);
+        }
+      }
     }
-    if (!have) {
-      if (SDL_Gamepad* pad = SDL_OpenGamepad(ids[i])) {
-        nav_gamepads_.push_back(pad);
+    SDL_free(ids);
+    for (auto it = nav_gamepads_.begin(); it != nav_gamepads_.end();) {
+      if (!SDL_GamepadConnected(static_cast<SDL_Gamepad*>(*it))) {
+        SDL_CloseGamepad(static_cast<SDL_Gamepad*>(*it));
+        it = nav_gamepads_.erase(it);
+      } else {
+        ++it;
       }
     }
   }
-  SDL_free(ids);
-  for (auto it = nav_gamepads_.begin(); it != nav_gamepads_.end();) {
-    if (!SDL_GamepadConnected(static_cast<SDL_Gamepad*>(*it))) {
-      SDL_CloseGamepad(static_cast<SDL_Gamepad*>(*it));
-      it = nav_gamepads_.erase(it);
-    } else {
-      ++it;
+  // Every pad navigates: OR the buttons, take the largest deflection per direction. A test run's
+  // scripted pad (rex/input/pad_script.h) is one more pad.
+  float values[kNavKeyCount] = {};
+  const bool scripted_pad = rex::input::PadScriptOn();
+  if (scripted_pad) {
+    const rex::input::PadScriptState scripted = rex::input::ReadPadScript();
+    for (size_t i = 0; i < std::size(kNavButtons); ++i) {
+      if (scripted.buttons & kNavButtons[i].xinput) {
+        values[i] = 1.0f;
+      }
+    }
+    // XInput's stick is +y up; SDL's (kNavAxes) is +y down.
+    const float stick[4] = {
+        scripted.thumb_lx < 0 ? 1.0f : 0.0f, scripted.thumb_lx > 0 ? 1.0f : 0.0f,
+        scripted.thumb_ly > 0 ? 1.0f : 0.0f, scripted.thumb_ly < 0 ? 1.0f : 0.0f};
+    for (size_t i = 0; i < 4; ++i) {
+      values[std::size(kNavButtons) + i] = stick[i];
     }
   }
-  // Every pad navigates: OR the buttons, take the largest deflection per direction.
-  float values[kNavKeyCount] = {};
   for (void* p : nav_gamepads_) {
     auto* pad = static_cast<SDL_Gamepad*>(p);
     for (size_t i = 0; i < std::size(kNavButtons); ++i) {
@@ -802,6 +847,24 @@ void ImGuiDrawer::UpdateGamepadNavigation() {
       v = kNavAxes[i].negative ? -v : v;
       float& slot = values[std::size(kNavButtons) + i];
       slot = std::max(slot, v);
+    }
+  }
+  // For a dialog that asked (ImGuiDialog::GamepadStickMovesCursor): the left stick, pushed more
+  // than half way, is the D-pad, in the direction it leans most; ImGui's own use of the stick
+  // (scrolling) is then off.
+  if (stick_moves) {
+    float* stick = &values[std::size(kNavButtons)];  // left, right, up, down
+    size_t most = 0;
+    for (size_t i = 1; i < 4; ++i) {
+      if (stick[i] > stick[most]) {
+        most = i;
+      }
+    }
+    if (stick[most] >= kNavStickAsDpad) {
+      values[kNavDpadForStick[most]] = 1.0f;
+    }
+    for (size_t i = 0; i < 4; ++i) {
+      stick[i] = 0.0f;
     }
   }
   for (size_t i = 0; i < kNavKeyCount; ++i) {
@@ -821,11 +884,14 @@ void ImGuiDrawer::UpdateGamepadNavigation() {
     }
     nav_keys_down_ = down ? (nav_keys_down_ | bit) : (nav_keys_down_ & ~bit);
   }
-  io.BackendFlags = nav_gamepads_.empty() ? (io.BackendFlags & ~ImGuiBackendFlags_HasGamepad)
-                                          : (io.BackendFlags | ImGuiBackendFlags_HasGamepad);
+  io.BackendFlags = (nav_gamepads_.empty() && !scripted_pad)
+                        ? (io.BackendFlags & ~ImGuiBackendFlags_HasGamepad)
+                        : (io.BackendFlags | ImGuiBackendFlags_HasGamepad);
   // Nobody polls SDL's queue for these when no SDL input driver exists yet (the launcher's setup
   // screen); the driver's own event watch has seen them at push time when it does.
-  SDL_FlushEvents(SDL_EVENT_JOYSTICK_AXIS_MOTION, SDL_EVENT_FINGER_DOWN - 1);
+  if (gamepad_subsystem_held_) {
+    SDL_FlushEvents(SDL_EVENT_JOYSTICK_AXIS_MOTION, SDL_EVENT_FINGER_DOWN - 1);
+  }
 }
 
 void ImGuiDrawer::ReleaseGamepadNavigation() {
@@ -834,6 +900,7 @@ void ImGuiDrawer::ReleaseGamepadNavigation() {
   }
   gamepad_nav_active_ = false;
   navigation_dialog_up_.store(false, std::memory_order_relaxed);
+  gamepad_navigation_up_.store(false, std::memory_order_relaxed);
   if (internal_state_) {
     ImGuiContext* previous = ImGui::GetCurrentContext();
     ImGui::SetCurrentContext(internal_state_);

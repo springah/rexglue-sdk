@@ -16,6 +16,7 @@
 #include <rex/chrono/clock.h>
 #include <rex/cvar.h>
 #include <rex/input/flags.h>
+#include <rex/input/pad_script.h>
 #include <rex/input/sdl/sdl_input_driver.h>
 #include <rex/logging.h>
 #include <rex/ui/virtual_key.h>
@@ -176,14 +177,15 @@ X_RESULT SDLInputDriver::GetCapabilities(uint32_t user_index, uint32_t flags,
 
   auto controller = GetControllerState(user_index);
   if (!controller) {
-    if (user_index != kWheelUserIndex || !wheel_.has_device()) {
+    if (!HasExtraButtons(user_index)) {
       return X_ERROR_DEVICE_NOT_CONNECTED;
     }
     // Player 1 holds a steering wheel and no gamepad: the wheel is the "pad".
     // (The input system turns the SubType into a wheel's for every driver.)
+    // A test run's scripted pad is a plain gamepad.
     std::memset(out_caps, 0, sizeof(*out_caps));
-    out_caps->type = 0x01;      // XINPUT_DEVTYPE_GAMEPAD
-    out_caps->sub_type = 0x02;  // XINPUT_DEVSUBTYPE_WHEEL
+    out_caps->type = 0x01;                                   // XINPUT_DEVTYPE_GAMEPAD
+    out_caps->sub_type = wheel_.has_device() ? 0x02 : 0x01;  // XINPUT_DEVSUBTYPE_WHEEL / _GAMEPAD
     out_caps->gamepad.buttons = 0xF3FF;
     out_caps->gamepad.left_trigger = 0xFF;
     out_caps->gamepad.right_trigger = 0xFF;
@@ -277,24 +279,31 @@ X_RESULT SDLInputDriver::GetState(uint32_t user_index, X_INPUT_STATE* out_state)
   auto controller = GetControllerState(user_index);
   // A steering wheel's buttons (and its d-pad) are player 1's, beside whatever
   // gamepad that player also holds. Its axes are not: a title reads those
-  // through GetWheelState.
-  const bool wheel = user_index == kWheelUserIndex && wheel_.has_device();
-  if (!controller && !wheel) {
+  // through GetWheelState. A test run's scripted buttons are player 1's too.
+  if (!controller && !HasExtraButtons(user_index)) {
     return X_ERROR_DEVICE_NOT_CONNECTED;
   }
-  const uint16_t wheel_buttons = (wheel && is_active) ? wheel_.Buttons() : uint16_t(0);
-  const bool wheel_changed = wheel && wheel_buttons != wheel_buttons_reported_;
-  if (wheel) {
-    wheel_buttons_reported_ = wheel_buttons;
+  const uint16_t buttons = TitleButtonsLocked(user_index, controller, is_active);
+  // The scripted pad's left stick, pushed all the way or not at all.
+  PadScriptState script = {};
+  if (is_active && user_index == kWheelUserIndex && PadScriptOn()) {
+    script = ReadPadScript();
   }
+  const uint32_t reported =
+      buttons | (script.thumb_lx < 0 ? 0x10000u : 0u) | (script.thumb_lx > 0 ? 0x20000u : 0u) |
+      (script.thumb_ly < 0 ? 0x40000u : 0u) | (script.thumb_ly > 0 ? 0x80000u : 0u);
+  const bool buttons_changed = reported != buttons_reported_[user_index];
+  buttons_reported_[user_index] = reported;
   if (!controller) {
-    if (wheel_changed) {
+    if (buttons_changed) {
       ++wheel_packet_number_;
     }
     if (out_state) {
       std::memset(out_state, 0, sizeof(*out_state));
       out_state->packet_number = wheel_packet_number_;
-      out_state->gamepad.buttons = wheel_buttons;
+      out_state->gamepad.buttons = buttons;
+      out_state->gamepad.thumb_lx = script.thumb_lx;
+      out_state->gamepad.thumb_ly = script.thumb_ly;
     }
     return X_ERROR_SUCCESS;
   }
@@ -303,7 +312,7 @@ X_RESULT SDLInputDriver::GetState(uint32_t user_index, X_INPUT_STATE* out_state)
   // multiple updates between GetState calls. Also track `is_active` to
   // increment the packet number if it changed.
   if ((is_active != controller->is_active) || (is_active && controller->state_changed) ||
-      wheel_changed) {
+      buttons_changed) {
     controller->state.packet_number++;
     controller->is_active = is_active;
     controller->state_changed = false;
@@ -311,14 +320,84 @@ X_RESULT SDLInputDriver::GetState(uint32_t user_index, X_INPUT_STATE* out_state)
   std::memcpy(out_state, &controller->state, sizeof(*out_state));
   if (!is_active) {
     // Simulate an "untouched" controller. When we become active again the
-    // pressed buttons aren't lost and will be visible again.
+    // sticks and triggers aren't lost and will be visible again; a button that
+    // is still held then stays hidden until it is let go (TitleButtonsLocked).
     std::memset(&out_state->gamepad, 0, sizeof(out_state->gamepad));
   }
-  if (wheel_buttons) {
-    out_state->gamepad.buttons =
-        static_cast<uint16_t>(static_cast<uint16_t>(out_state->gamepad.buttons) | wheel_buttons);
+  out_state->gamepad.buttons = buttons;
+  if (script.thumb_lx != 0) {
+    out_state->gamepad.thumb_lx = script.thumb_lx;
+  }
+  if (script.thumb_ly != 0) {
+    out_state->gamepad.thumb_ly = script.thumb_ly;
   }
   return X_ERROR_SUCCESS;
+}
+
+X_RESULT SDLInputDriver::GetRawState(uint32_t user_index, X_INPUT_STATE* out_state) {
+  if (!sdl_events_initialized_ || !SDL_Gamepad_initialized_ || !attached_window_) {
+    return X_ERROR_DEVICE_NOT_CONNECTED;
+  }
+  if (user_index >= HID_SDL_USER_COUNT) {
+    return X_ERROR_BAD_ARGUMENTS;
+  }
+  QueueControllerUpdate();
+  auto guard = DrainAndLock();
+  auto controller = GetControllerState(user_index);
+  const bool extra = HasExtraButtons(user_index);
+  if (!controller && !extra) {
+    return X_ERROR_DEVICE_NOT_CONNECTED;
+  }
+  if (out_state) {
+    if (controller) {
+      std::memcpy(out_state, &controller->state, sizeof(*out_state));
+    } else {
+      std::memset(out_state, 0, sizeof(*out_state));
+      out_state->packet_number = wheel_packet_number_;
+    }
+    if (extra) {
+      uint16_t buttons = static_cast<uint16_t>(out_state->gamepad.buttons);
+      if (wheel_.has_device()) {
+        buttons |= wheel_.Buttons();
+      }
+      const PadScriptState script = ReadPadScript();
+      buttons |= script.buttons;
+      out_state->gamepad.buttons = buttons;
+      if (script.thumb_lx != 0) {
+        out_state->gamepad.thumb_lx = script.thumb_lx;
+      }
+      if (script.thumb_ly != 0) {
+        out_state->gamepad.thumb_ly = script.thumb_ly;
+      }
+    }
+  }
+  return X_ERROR_SUCCESS;
+}
+
+bool SDLInputDriver::HasExtraButtons(uint32_t user_index) const {
+  return user_index == kWheelUserIndex && (wheel_.has_device() || PadScriptOn());
+}
+
+uint16_t SDLInputDriver::TitleButtonsLocked(uint32_t user_index, const ControllerState* controller,
+                                            bool is_active) {
+  uint16_t buttons = 0;
+  if (controller) {
+    buttons |= static_cast<uint16_t>(controller->state.gamepad.buttons);
+  }
+  if (HasExtraButtons(user_index)) {
+    if (wheel_.has_device()) {
+      buttons |= wheel_.Buttons();
+    }
+    buttons |= PadScriptButtons();
+  }
+  const bool claimed = gamepads_claimed();
+  uint16_t& held = held_at_resume_[user_index];
+  if (!claimed && was_claimed_[user_index]) {
+    held = buttons;
+  }
+  was_claimed_[user_index] = claimed;
+  held &= buttons;
+  return is_active ? static_cast<uint16_t>(buttons & ~held) : uint16_t(0);
 }
 
 X_RESULT SDLInputDriver::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration) {
@@ -439,10 +518,13 @@ X_RESULT SDLInputDriver::GetKeystroke(uint32_t users, uint32_t flags,
     // If input is not active (e.g. due to a dialog overlay), force buttons to
     // "unpressed". The algorithm will automatically send UP events when
     // `is_active()` goes low and DOWN events when it goes high again.
+    // A button that was already held when the title got the pad back (the one
+    // that closed a dialog) is no DOWN event either: see TitleButtonsLocked.
+    TitleButtonsLocked(user_index, controller, is_active);
+    const uint16_t pad_butts = static_cast<uint16_t>(controller->state.gamepad.buttons) &
+                               static_cast<uint16_t>(~held_at_resume_[user_index]);
     const uint64_t curr_butts =
-        is_active
-            ? (controller->state.gamepad.buttons | AnalogToKeyfield(controller->state.gamepad))
-            : uint64_t(0);
+        is_active ? (pad_butts | AnalogToKeyfield(controller->state.gamepad)) : uint64_t(0);
     KeystrokeState& last = keystroke_states_.at(user_index);
 
     // Handle repeating
@@ -560,9 +642,9 @@ void SDLInputDriver::ProcessEventLocked(const SDL_Event& event) {
       }
       break;
     case SDL_EVENT_JOYSTICK_REMOVED:
-      if (wheel_.OnJoystickRemoved(event.jdevice.which)) {
-        wheel_buttons_reported_ = 0;
-      }
+      // (What GetState last reported for the player is compared again at the
+      // next read, so buttons that went with the wheel count as a change.)
+      wheel_.OnJoystickRemoved(event.jdevice.which);
       break;
     case SDL_EVENT_GAMEPAD_ADDED:
       OnControllerDeviceAddedLocked(event);

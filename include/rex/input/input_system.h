@@ -10,7 +10,10 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <chrono>
+#include <cstdint>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 #include <rex/input/input.h>
@@ -36,9 +39,33 @@ class InputSystem : public system::IInputSystem {
   void AddDriver(std::unique_ptr<InputDriver> driver);
   void AttachWindow(rex::ui::Window* window);
   void SetActiveCallback(std::function<bool()> callback);
+  // For the gamepad drivers only (InputDriver::set_gamepads_claimed_callback):
+  // true while a dialog navigated with the pad has the gamepads.
+  void SetGamepadsClaimedCallback(std::function<bool()> callback);
+
+  // A chord of buttons the app keeps for itself (Start+Back to open its
+  // settings, say), read by the app through GetRawState. The title must not act
+  // on a press that turns out to be half of the chord, and two buttons never go
+  // down in the same instant, so each button of the chord reaches the title
+  // (GetState) only once it has been held alone for `hold_back`:
+  //
+  //  - the rest of the chord goes down within that time: the whole press is kept
+  //    from the title until each button is let go;
+  //  - it is let go within that time (a short tap): the title sees it then, for
+  //    as long as it was held (two reads at least);
+  //  - it is still held alone after that time: the title sees it from then on.
+  //
+  // So a lone press of a chord button is `hold_back` late and no shorter, and
+  // every other button, the sticks and the triggers are untouched. A button
+  // that was already passed on when the rest of the chord arrives stays passed
+  // on (it was a press of its own). `buttons` = 0 turns it off (the default).
+  void ReserveChord(uint16_t buttons, std::chrono::milliseconds hold_back);
 
   X_RESULT GetCapabilities(uint32_t user_index, uint32_t flags, X_INPUT_CAPABILITIES* out_caps);
   X_RESULT GetState(uint32_t user_index, X_INPUT_STATE* out_state);
+  // The same merge over InputDriver::GetRawState: what is held, whatever the
+  // title is allowed to see.
+  X_RESULT GetRawState(uint32_t user_index, X_INPUT_STATE* out_state);
   X_RESULT SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration);
   X_RESULT GetKeystroke(uint32_t user_index, uint32_t flags, X_INPUT_KEYSTROKE* out_keystroke);
 
@@ -52,6 +79,30 @@ class InputSystem : public system::IInputSystem {
   X_RESULT WheelFFSetGain(uint32_t user_index, uint32_t gain);
 
  private:
+  X_RESULT MergeState(uint32_t user_index, X_INPUT_STATE* out_state, bool raw);
+  void HoldBackChord(uint32_t user_index, X_INPUT_STATE* state);
+
+  // ReserveChord's state: per user, per button of the chord.
+  enum class ChordPhase : uint8_t { kUp, kPending, kPassing, kKept, kTap };
+  struct ChordButton {
+    ChordPhase phase = ChordPhase::kUp;
+    std::chrono::steady_clock::time_point since;  // kPending: first read that saw it down
+    std::chrono::steady_clock::time_point until;  // kTap: shown to the title until then
+    uint32_t reads = 0;                           // kPending: reads since then
+  };
+  struct ChordUser {
+    ChordButton button[16];
+    uint16_t shown = 0;  // the chord buttons the title was last told are down
+    uint32_t changes =
+        0;  // added to the packet number: the title looks at a state whose number changed
+  };
+  std::mutex chord_mutex_;
+  // SetGamepadsClaimedCallback's, kept for HoldBackChord.
+  std::function<bool()> gamepads_claimed_;
+  uint16_t chord_buttons_ = 0;
+  std::chrono::milliseconds chord_hold_back_{0};
+  ChordUser chord_users_[4];
+
   rex::ui::Window* window_ = nullptr;
 
   std::vector<std::unique_ptr<InputDriver>> drivers_;

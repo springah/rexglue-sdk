@@ -10,6 +10,7 @@
  */
 
 #include <array>
+#include <cstring>
 #include <filesystem>
 
 #include <rex/assert.h>
@@ -136,6 +137,43 @@ X_RESULT XinputInputDriver::GetCapabilities(uint32_t user_index, uint32_t flags,
 }
 
 X_RESULT XinputInputDriver::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
+  X_RESULT result = GetRawState(user_index, out_state);
+  if (result || user_index >= 4) {
+    return result;
+  }
+  // While the caller is not allowed to see the pad (an overlay or a dialog has
+  // it) it reads an untouched one. A button still held when a dialog that had
+  // claimed the gamepads gives them back stays hidden until it is let go: the
+  // press that closed the dialog is not also a press in the title. Only the
+  // claim does that; the active callback may answer differently on different
+  // threads, and a latch on it would hide every button from both. The packet
+  // number moves with every such change, for a title that only looks at a
+  // state whose number changed.
+  const bool active = is_active();
+  const bool claimed = gamepads_claimed();
+  const uint16_t raw = static_cast<uint16_t>(out_state->gamepad.buttons);
+  uint16_t buttons = active ? raw : uint16_t(0);
+  uint16_t& held = held_at_resume_[user_index];
+  const uint16_t held_before = held;
+  if (!claimed && was_claimed_[user_index]) {
+    held = raw;
+  }
+  was_claimed_[user_index] = claimed;
+  held &= raw;
+  if (active != title_active_[user_index] || held != held_before) {
+    ++packet_offset_[user_index];
+  }
+  title_active_[user_index] = active;
+  if (!active) {
+    std::memset(&out_state->gamepad, 0, sizeof(out_state->gamepad));
+  }
+  out_state->gamepad.buttons = buttons & static_cast<uint16_t>(~held);
+  out_state->packet_number =
+      static_cast<uint32_t>(out_state->packet_number) + packet_offset_[user_index];
+  return result;
+}
+
+X_RESULT XinputInputDriver::GetRawState(uint32_t user_index, X_INPUT_STATE* out_state) {
   DWORD skipper = should_skip(user_index);
   if (skipper) {
     return skipper;
