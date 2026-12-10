@@ -111,6 +111,15 @@ class SettingsDialog : public ImGuiDialog {
   // otherwise the close handler is called.
   virtual bool OnGamepadBack() { return false; }
 
+  // The dialog's size and its gap to the viewport's top left corner before it
+  // is fitted to the viewport, in layout units (the font's size / 10).
+  static constexpr float kNaturalWidth = 620.0f;
+  static constexpr float kNaturalHeight = 480.0f;
+  static constexpr float kNaturalMargin = 6.0f;
+  // Pixels at the viewport's right edge that the dialog stays out of, for a
+  // subclass's own window there. Set before OnDraw; 0 (the default) = none.
+  void SetReservedRight(float pixels) { reserved_right_ = pixels > 0.0f ? pixels : 0.0f; }
+
  private:
   // Quick-access display settings (resolution preset, fullscreen, vsync) shown
   // above the generic cvar list when the root category is selected.
@@ -129,6 +138,7 @@ class SettingsDialog : public ImGuiDialog {
   std::filesystem::path config_path_;
   std::function<void()> save_handler_;
   std::function<void()> close_handler_;
+  float reserved_right_ = 0.0f;  // SetReservedRight
 
   // Gamepad navigation. pane_request_: the pane the cursor is to go to this
   // frame (-1 none). focused_pane_: the pane ImGui's focus was last seen in;

@@ -787,18 +787,34 @@ void SettingsDialog::OnDraw(ImGuiIO& io) {
 
   // Open at the scaled size, but never larger than the host viewport, and clamp
   // every frame so the window + resize grips stay on-screen at any overlay_scale.
-  const ImVec2 work_size = ImGui::GetMainViewport()->WorkSize;
-  ImVec2 want(620.0f * scale, 480.0f * scale);
+  // (The viewport less what a subclass reserved at its right edge, but never
+  // less than half of it.)
+  const ImVec2 viewport_size = ImGui::GetMainViewport()->WorkSize;
+  const ImVec2 work_size(std::max(viewport_size.x - reserved_right_, viewport_size.x * 0.5f),
+                         viewport_size.y);
+  ImVec2 want(kNaturalWidth * scale, kNaturalHeight * scale);
   want.x = std::min(want.x, work_size.x * 0.95f);
   want.y = std::min(want.y, work_size.y * 0.95f);
-  ImGui::SetNextWindowSize(want, ImGuiCond_FirstUseEver);
+  // Sized and placed when it is first shown, and again whenever the layout unit
+  // or the room changes (the app's font follows the window's height, so F11 or
+  // a text-size setting changes it): the old size was made for the old text,
+  // and stayed, with text that no longer fitted it. Kept across dialogs, so
+  // closing and reopening leaves a window the player resized as it was.
+  static ImVec2 laid_out_for_room(0.0f, 0.0f);
+  static float laid_out_for_scale = 0.0f;
+  const bool lay_out = scale != laid_out_for_scale || work_size.x != laid_out_for_room.x ||
+                       work_size.y != laid_out_for_room.y;
+  laid_out_for_scale = scale;
+  laid_out_for_room = work_size;
+  const ImGuiCond place = lay_out ? ImGuiCond_Always : ImGuiCond_FirstUseEver;
+  ImGui::SetNextWindowSize(want, place);
   // Open inside the viewport. ImGui's default corner (60, 60) plus a window
   // that is 95% of the viewport tall put the bottom bar off-screen.
   const ImVec2 work_pos = ImGui::GetMainViewport()->WorkPos;
   ImGui::SetNextWindowPos(
-      ImVec2(work_pos.x + std::clamp((work_size.x - want.x) * 0.5f, 0.0f, 6.0f * scale),
-             work_pos.y + std::clamp((work_size.y - want.y) * 0.5f, 0.0f, 6.0f * scale)),
-      ImGuiCond_FirstUseEver);
+      ImVec2(work_pos.x + std::clamp((work_size.x - want.x) * 0.5f, 0.0f, kNaturalMargin * scale),
+             work_pos.y + std::clamp((work_size.y - want.y) * 0.5f, 0.0f, kNaturalMargin * scale)),
+      place);
   ImGui::SetNextWindowSizeConstraints(
       ImVec2(std::min(320.0f * scale, work_size.x), std::min(240.0f * scale, work_size.y)),
       work_size);
