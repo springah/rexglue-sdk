@@ -73,6 +73,8 @@ rex::ui::OverlayCvarLabeler g_labeler;
 std::function<void()> g_display_rows;
 std::function<void()> g_reset_handler;
 rex::ui::OverlayKeybindSharing g_keybind_sharing;
+std::string g_section_category;
+rex::ui::OverlaySectionDraw g_section_draw;
 
 // The key names of a bind's value ("Up, W" -> Up and W), without the spaces
 // around them.
@@ -686,6 +688,16 @@ void SetSettingsOverlayKeybindSharing(OverlayKeybindSharing may_share) {
   g_keybind_sharing = std::move(may_share);
 }
 
+void SetSettingsOverlaySection(std::string category, OverlaySectionDraw draw) {
+  if (category.empty() || !draw) {
+    g_section_category.clear();
+    g_section_draw = nullptr;
+    return;
+  }
+  g_section_category = std::move(category);
+  g_section_draw = std::move(draw);
+}
+
 void SettingsDialog::OnDraw(ImGuiIO& io) {
   auto& registry = rex::cvar::GetRegistry();
   const bool show_advanced = REXCVAR_QUERY(bool, settings_show_advanced);
@@ -698,6 +710,9 @@ void SettingsDialog::OnDraw(ImGuiIO& io) {
     if (IsCvarVisible(entry, show_advanced))
       category_set.insert(entry.category);
   }
+  const bool has_section = g_section_draw != nullptr;
+  if (has_section)
+    category_set.insert(g_section_category);
 
   // Build the category tree: for "Input/Keybinds/Controller", also register the
   // parent nodes "Input" and "Input/Keybinds".
@@ -989,6 +1004,10 @@ void SettingsDialog::OnDraw(ImGuiIO& io) {
       FocusLastItemIfPaneRequested(kPaneSettings);
     }
     ImGui::EndTable();
+  }
+  if (has_section && !searching && category_matches(g_section_category)) {
+    ImGui::Spacing();
+    g_section_draw([this] { FocusLastItemIfPaneRequested(kPaneSettings); });
   }
   ImGui::EndChild();
 

@@ -14,12 +14,103 @@
 
 #pragma once
 
+#include <array>
 #include <cstdint>
+#include <string>
+#include <string_view>
+#include <vector>
 
 namespace rex::input {
 
 // The one user a host wheel is given to: player 1.
 inline constexpr uint32_t kWheelUserIndex = 0;
+
+// The names a wheel_buttons setting gives the wheel's buttons, in its order.
+inline constexpr std::array<std::string_view, 22> kWheelButtonNames = {
+    "a",     "b",     "x",     "y",     "start", "back",  "lb",       "rb",
+    "ls",    "rs",    "up",    "down",  "left",  "right", "shift_up", "shift_down",
+    "gear1", "gear2", "gear3", "gear4", "gear5", "gear6",
+};
+
+// ── Setting a wheel up by pressing (a settings screen) ──
+// A capture watches the wheel and every other joystick that is not a gamepad
+// (pedals on a cable of their own) for the next axis that moves well away from
+// where it rested, or the next button that goes down. It ends by itself after
+// kWheelCaptureSeconds. See InputSystem::WheelCaptureStart.
+inline constexpr float kWheelCaptureSeconds = 8.0f;
+
+enum class WheelCaptureKind : uint8_t {
+  kSteering,  // turn the wheel to the right
+  kPedal,     // press a pedal all the way down
+  kButton,    // press a button
+};
+
+enum class WheelCaptureStatus : uint8_t {
+  kNone,       // no capture
+  kWaiting,    // still watching
+  kDone,       // found one: the fields below say what
+  kTimedOut,   // nothing moved in time
+  kCancelled,  // the wheel went away
+};
+
+struct WheelCaptureResult {
+  WheelCaptureStatus status = WheelCaptureStatus::kNone;
+  WheelCaptureKind kind = WheelCaptureKind::kPedal;
+  float seconds_left = 0.0f;  // kWaiting
+  // kDone:
+  int index = -1;        // axis or button number on its device
+  int direction = 0;     // an axis: +1 its value rose, -1 it fell
+  bool half = false;     // a pedal that rested at the centre of its range
+  bool on_wheel = true;  // false: a device of its own (below)
+  uint16_t vendor = 0;
+  uint16_t product = 0;
+  std::string device_name;
+  // The value for the setting, in its own format: wheel_steering_axis /
+  // wheel_accelerator_axis / wheel_brake_axis ("2-", "1+half",
+  // "1DD2:100C/1+"), or a button's number in wheel_buttons ("3", "1DD2:100C/3").
+  std::string setting;
+};
+
+// What one axis setting comes to on the connected devices.
+struct WheelAxisInfo {
+  bool automatic = true;      // the setting says auto
+  bool mapped = false;        // auto through SDL's gamepad mapping (no axis number)
+  int index = -1;             // the axis read
+  int direction = 0;          // +1 as it is, -1 reversed, 0 not known yet (auto, nothing reported)
+  bool half = false;          // read from the centre of its range
+  bool centre_guess = false;  // auto, and it first reported near the middle: a guess
+  bool on_wheel = true;
+  bool device_connected = true;  // false: the device the setting names is not plugged in
+  uint16_t vendor = 0;
+  uint16_t product = 0;
+  std::string device_name;
+};
+
+// The wheel as a settings screen shows it.
+struct WheelSetupInfo {
+  bool enabled = false;     // the wheel setting is on
+  bool has_device = false;  // a wheel is open (not the dry run)
+  std::string name;
+  uint16_t vendor = 0;
+  uint16_t product = 0;
+  int axes = 0;
+  int buttons = 0;
+  bool gamepad_mapping = false;
+  // What the game reads now: -1..1, 0..1, 0..1.
+  float steering = 0.0f;
+  float accelerator = 0.0f;
+  float brake = 0.0f;
+  WheelAxisInfo steering_axis, accelerator_axis, brake_axis;
+  // The button map in force as name:number pairs, "auto" spelled out.
+  std::string buttons_map;
+  bool buttons_auto = true;
+  // Bit n: kWheelButtonNames[n] is held now, through the map in force.
+  uint32_t names_held = 0;
+  // Raw button numbers held now on the wheel, as "3 7".
+  std::string raw_held;
+  // Other joysticks that are not gamepads (a capture watches them too).
+  std::vector<std::string> other_devices;
+};
 
 struct WheelState {
   float steering = 0.0f;     // -1 (full left) .. +1 (full right), over the whole rotation

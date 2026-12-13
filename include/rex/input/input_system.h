@@ -78,6 +78,15 @@ class InputSystem : public system::IInputSystem {
   X_RESULT WheelFFOperate(uint32_t user_index, const FFOperation* operations, size_t count);
   X_RESULT WheelFFSetGain(uint32_t user_index, uint32_t gain);
 
+  // Setting the wheel up from a settings screen (InputDriver::GetWheelSetupInfo
+  // and the WheelCapture* calls): the first driver that holds a wheel answers.
+  // Callable from the UI's render thread.
+  bool GetWheelSetupInfo(uint32_t user_index, WheelSetupInfo* out);
+  bool WheelCaptureStart(uint32_t user_index, WheelCaptureKind kind);
+  // False (and `out` kNone) when no driver has a capture to report.
+  bool WheelCapturePoll(uint32_t user_index, WheelCaptureResult* out);
+  void WheelCaptureCancel(uint32_t user_index);
+
  private:
   X_RESULT MergeState(uint32_t user_index, X_INPUT_STATE* out_state, bool raw);
   void HoldBackChord(uint32_t user_index, X_INPUT_STATE* state);

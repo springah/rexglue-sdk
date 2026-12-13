@@ -35,8 +35,12 @@ class SDLWheel {
   // both may arrive for one device, in either order). True when this call took
   // it as the wheel.
   bool OnJoystickAdded(SDL_JoystickID id);
-  // True when `id` was the wheel; it is closed.
+  // True when `id` was the wheel; it is closed. Another device that went (a
+  // pedal set the settings name, a device a capture watched) is let go.
   bool OnJoystickRemoved(SDL_JoystickID id);
+  // A joystick that is not the wheel appeared: it may be the pedals a setting
+  // names ("1DD2:100C/1-"), opened at the next read.
+  void OnOtherJoystickAdded(SDL_JoystickID /*id*/) { extras_dirty_ = true; }
   // `id` is the open wheel: the gamepad path must leave that device alone.
   bool Owns(SDL_JoystickID id) const { return joystick_ != nullptr && id == instance_id_; }
   void Close();
@@ -64,16 +68,53 @@ class SDLWheel {
   bool FFOperate(const FFOperation* operations, size_t count);
   bool FFSetGain(uint32_t gain);
 
+  // A settings screen (rex/input/wheel.h). False without a wheel device.
+  bool GetSetupInfo(WheelSetupInfo* out);
+  bool CaptureStart(WheelCaptureKind kind);
+  // Fills `out`; false when there is no capture to report.
+  bool CapturePoll(WheelCaptureResult* out);
+  void CaptureCancel();
+
  private:
+  // A device besides the wheel: 0 = the wheel, else vendor << 16 | product.
+  using DeviceKey = uint32_t;
   struct AxisSpec {
     bool automatic = true;
     int index = -1;
     int direction = 0;  // 0 not said, +1 as it is, -1 runs backwards
+    bool half = false;  // rests at the centre: read from there toward `direction`
+    DeviceKey device = 0;
   };
   struct ButtonMap {
-    // Joystick button numbers, -1 = none. Order of kButtonNames in the .cpp.
+    // Joystick button numbers, -1 = none, and the device each is on. Order of
+    // kWheelButtonNames.
     std::array<int, 22> button;
-    ButtonMap() { button.fill(-1); }
+    std::array<DeviceKey, 22> device;
+    ButtonMap() {
+      button.fill(-1);
+      device.fill(0);
+    }
+  };
+  // A joystick opened besides the wheel because a setting names it.
+  struct Extra {
+    DeviceKey key = 0;
+    SDL_Joystick* joystick = nullptr;
+    SDL_JoystickID id = 0;
+    std::string name;
+    int axes = 0;
+    int buttons = 0;
+  };
+  // A device a capture watches, with where its axes and buttons began.
+  struct CaptureDevice {
+    SDL_Joystick* joystick = nullptr;
+    bool opened = false;  // this capture holds a reference on it
+    SDL_JoystickID id = 0;
+    DeviceKey key = 0;
+    std::string name;
+    uint16_t vendor = 0;
+    uint16_t product = 0;
+    std::vector<int> rest, low, high, peak_value;
+    std::vector<uint8_t> held_at_start;  // buttons: still down since the start
   };
   struct Inputs {
     uint16_t xbuttons = 0;
@@ -83,11 +124,25 @@ class SDLWheel {
   };
 
   void RefreshConfig();
+  // Opens the devices the settings name and lets go of the rest.
+  void SyncExtras();
+  const Extra* FindExtra(DeviceKey key) const;
+  // The joystick an axis or button setting reads, and its axis / button count.
+  SDL_Joystick* Device(DeviceKey key, int* axes, int* buttons) const;
+  DeviceKey KeyOf(SDL_Joystick* joystick) const;
   float ReadSteering() const;
-  float ReadPedal(const AxisSpec& spec, int default_index, SDL_GamepadAxis mapped_axis) const;
+  // `setting`: the cvar's name, for a warning about a pedal that rests at the
+  // centre of its range on auto.
+  float ReadPedal(const AxisSpec& spec, int default_index, SDL_GamepadAxis mapped_axis,
+                  const char* setting);
+  WheelAxisInfo DescribeAxis(const AxisSpec& spec, int default_index, bool pedal) const;
   Inputs ReadInputs() const;
-  bool RawButton(int number) const;
+  bool RawButton(size_t slot) const;
+  // The button map in force as name:number pairs ("auto" spelled out).
+  std::string EffectiveButtons() const;
   void LogInputs(const WheelState& state, const Inputs& inputs);
+  void CaptureStep();
+  void CaptureFinish(WheelCaptureStatus status);
 
   SDL_Joystick* joystick_ = nullptr;
   SDL_Gamepad* gamepad_ = nullptr;  // the same device, when SDL has a gamepad mapping for it
@@ -104,6 +159,26 @@ class SDLWheel {
   bool buttons_automatic_ = true;
   ButtonMap button_map_;
   bool has_h_shifter_ = false;
+
+  std::vector<Extra> extras_;
+  bool extras_dirty_ = true;
+  std::vector<DeviceKey> missing_logged_;  // named but not connected: said once
+  uint32_t centre_warned_ = 0;             // bit per wheel axis: the auto warning was given
+
+  // The capture a settings screen runs (CaptureStart).
+  struct Capture {
+    bool active = false;
+    WheelCaptureKind kind = WheelCaptureKind::kPedal;
+    uint64_t start_ms = 0;
+    std::vector<CaptureDevice> devices;
+    int best_device = -1;
+    int best_axis = -1;
+    int best_peak = 0;          // the largest distance from rest any axis reached
+    uint64_t crossed_ms = 0;    // when it first passed the threshold
+    WheelCaptureResult result;  // a finished capture, until it is reported
+    bool result_pending = false;
+  };
+  Capture capture_;
 
   uint64_t last_log_ms_ = 0;
   std::string last_log_line_;

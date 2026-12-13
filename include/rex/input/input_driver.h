@@ -72,6 +72,23 @@ class InputDriver {
     return X_ERROR_DEVICE_NOT_CONNECTED;
   }
 
+  // Setting the wheel up from a settings screen (rex/input/wheel.h). Safe to
+  // call from any thread (a UI's render thread); a driver without a wheel
+  // answers false, which is the default.
+  //
+  // GetWheelSetupInfo: what the wheel is and what each setting comes to.
+  virtual bool GetWheelSetupInfo(uint32_t /*user_index*/, WheelSetupInfo* /*out*/) { return false; }
+  // Start watching for an axis or button (a capture running is replaced).
+  // False when there is no wheel device to watch.
+  virtual bool WheelCaptureStart(uint32_t /*user_index*/, WheelCaptureKind /*kind*/) {
+    return false;
+  }
+  // Where the capture is. A finished one is reported once, then kNone.
+  virtual bool WheelCapturePoll(uint32_t /*user_index*/, WheelCaptureResult* /*out*/) {
+    return false;
+  }
+  virtual void WheelCaptureCancel(uint32_t /*user_index*/) {}
+
   virtual void OnWindowAvailable(rex::ui::Window* /*window*/) {}
 
   void set_is_active_callback(std::function<bool()> is_active_callback) {

@@ -362,6 +362,42 @@ X_RESULT InputSystem::WheelFFSetGain(uint32_t user_index, uint32_t gain) {
   return X_ERROR_DEVICE_NOT_CONNECTED;
 }
 
+bool InputSystem::GetWheelSetupInfo(uint32_t user_index, WheelSetupInfo* out) {
+  for (auto& driver : drivers_) {
+    if (driver->GetWheelSetupInfo(user_index, out)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool InputSystem::WheelCaptureStart(uint32_t user_index, WheelCaptureKind kind) {
+  for (auto& driver : drivers_) {
+    if (driver->WheelCaptureStart(user_index, kind)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool InputSystem::WheelCapturePoll(uint32_t user_index, WheelCaptureResult* out) {
+  for (auto& driver : drivers_) {
+    if (driver->WheelCapturePoll(user_index, out)) {
+      return true;
+    }
+  }
+  if (out) {
+    *out = WheelCaptureResult{};
+  }
+  return false;
+}
+
+void InputSystem::WheelCaptureCancel(uint32_t user_index) {
+  for (auto& driver : drivers_) {
+    driver->WheelCaptureCancel(user_index);
+  }
+}
+
 std::unique_ptr<InputSystem> CreateDefaultInputSystem(bool tool_mode) {
   auto input = std::make_unique<InputSystem>(nullptr);
 

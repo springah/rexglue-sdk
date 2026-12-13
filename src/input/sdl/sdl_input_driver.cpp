@@ -17,6 +17,7 @@
 #include <rex/cvar.h>
 #include <rex/input/flags.h>
 #include <rex/input/pad_script.h>
+#include <rex/input/sdl/sdl_fake_joysticks.h>
 #include <rex/input/sdl/sdl_input_driver.h>
 #include <rex/logging.h>
 #include <rex/ui/virtual_key.h>
@@ -103,6 +104,9 @@ void SDLInputDriver::OnWindowAvailable(rex::ui::Window* window) {
       }
       SDL_Gamepad_initialized_ = true;
 
+      // A test run's joysticks that are not there (REX_FAKE_JOYSTICKS).
+      AttachFakeJoysticks();
+
       // Load custom controller mappings if available
       if (!REXCVAR_GET(hid_mappings_file).empty()) {
         std::filesystem::path mappings_path(REXCVAR_GET(hid_mappings_file));
@@ -143,6 +147,7 @@ void SDLInputDriver::OnClosing(rex::ui::UIEvent&) {
       wheel_.Shutdown();  // stops any force still playing
     }
     if (SDL_Gamepad_initialized_) {
+      DetachFakeJoysticks();
       SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
       SDL_Gamepad_initialized_ = false;
     }
@@ -254,6 +259,43 @@ X_RESULT SDLInputDriver::WheelFFSetGain(uint32_t user_index, uint32_t gain) {
   }
   auto guard = DrainAndLock();
   return wheel_.FFSetGain(gain) ? X_ERROR_SUCCESS : X_ERROR_DEVICE_NOT_CONNECTED;
+}
+
+// A settings screen setting the wheel up. Called from the UI's render thread;
+// the wheel is only touched under the controllers lock, as everywhere else.
+bool SDLInputDriver::GetWheelSetupInfo(uint32_t user_index, WheelSetupInfo* out) {
+  if (!WheelReachable(user_index)) {
+    return false;
+  }
+  QueueControllerUpdate();
+  auto guard = DrainAndLock();
+  return wheel_.GetSetupInfo(out);
+}
+
+bool SDLInputDriver::WheelCaptureStart(uint32_t user_index, WheelCaptureKind kind) {
+  if (!WheelReachable(user_index)) {
+    return false;
+  }
+  QueueControllerUpdate();
+  auto guard = DrainAndLock();
+  return wheel_.CaptureStart(kind);
+}
+
+bool SDLInputDriver::WheelCapturePoll(uint32_t user_index, WheelCaptureResult* out) {
+  if (!WheelReachable(user_index)) {
+    return false;
+  }
+  QueueControllerUpdate();
+  auto guard = DrainAndLock();
+  return wheel_.CapturePoll(out);
+}
+
+void SDLInputDriver::WheelCaptureCancel(uint32_t user_index) {
+  if (!WheelReachable(user_index)) {
+    return;
+  }
+  auto guard = DrainAndLock();
+  wheel_.CaptureCancel();
 }
 
 X_RESULT SDLInputDriver::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
@@ -639,6 +681,9 @@ void SDLInputDriver::ProcessEventLocked(const SDL_Event& event) {
           controllers_.at(*idx) = {};
           keystroke_states_.at(*idx) = {};
         }
+      } else {
+        // Perhaps pedals on a cable of their own that a setting names.
+        wheel_.OnOtherJoystickAdded(event.jdevice.which);
       }
       break;
     case SDL_EVENT_JOYSTICK_REMOVED:

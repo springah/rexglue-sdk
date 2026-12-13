@@ -53,6 +53,11 @@ class SDLInputDriver final : public InputDriver, public rex::ui::WindowListener 
                           size_t count) override;
   X_RESULT WheelFFSetGain(uint32_t user_index, uint32_t gain) override;
 
+  bool GetWheelSetupInfo(uint32_t user_index, WheelSetupInfo* out) override;
+  bool WheelCaptureStart(uint32_t user_index, WheelCaptureKind kind) override;
+  bool WheelCapturePoll(uint32_t user_index, WheelCaptureResult* out) override;
+  void WheelCaptureCancel(uint32_t user_index) override;
+
  private:
   struct ControllerState {
     SDL_Gamepad* sdl;

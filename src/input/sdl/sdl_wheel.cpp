@@ -31,14 +31,18 @@ REXCVAR_DEFINE_STRING(wheel_steering_axis, "auto", "Input",
                       "lists them; add - when it runs backwards (0-)");
 REXCVAR_DEFINE_STRING(wheel_accelerator_axis, "auto", "Input",
                       "Wheel: joystick axis of the accelerator. auto, or an axis number; add + "
-                      "when the value rises as the pedal goes down, - when it falls");
+                      "when the value rises as the pedal goes down, - when it falls; add half "
+                      "for a pedal that rests at the centre of its range (1+half). A pedal on a "
+                      "USB cable of its own: its vendor:product id first (1DD2:100C/1-)");
 REXCVAR_DEFINE_STRING(wheel_brake_axis, "auto", "Input",
                       "Wheel: joystick axis of the brake. auto, or an axis number; add + when "
-                      "the value rises as the pedal goes down, - when it falls");
+                      "the value rises as the pedal goes down, - when it falls; half and a "
+                      "vendor:product id as for the accelerator");
 REXCVAR_DEFINE_STRING(
     wheel_buttons, "auto", "Input",
     "Wheel: which joystick button is which, as name:number pairs. Names: a b x "
-    "y start back lb rb ls rs up down left right shift_up shift_down gear1..gear6");
+    "y start back lb rb ls rs up down left right shift_up shift_down gear1..gear6. A button "
+    "on another device: name:vendor:product/number (shift_up:1DD2:100C/0)");
 REXCVAR_DEFINE_INT32(wheel_rotation, 270, "Input",
                      "Wheel: degrees of rotation, lock to lock, that the wheel is set to in its "
                      "own software. The game turns that into its own steering lock")
@@ -89,11 +93,8 @@ enum ButtonSlot : size_t {
   kSlotGear6,
   kSlotCount,
 };
-constexpr std::array<std::string_view, kSlotCount> kButtonNames = {
-    "a",     "b",     "x",     "y",     "start", "back",  "lb",       "rb",
-    "ls",    "rs",    "up",    "down",  "left",  "right", "shift_up", "shift_down",
-    "gear1", "gear2", "gear3", "gear4", "gear5", "gear6",
-};
+constexpr const auto& kButtonNames = kWheelButtonNames;
+static_assert(kWheelButtonNames.size() == kSlotCount);
 // XInput bit of the first fourteen slots.
 constexpr std::array<uint16_t, 14> kSlotXButton = {
     X_INPUT_GAMEPAD_A,
@@ -147,6 +148,59 @@ int ParseNumber(std::string_view text) {
   }
   return value;
 }
+
+// "1dd2:100c" -> 0x1DD2100C; anything else -> 0.
+uint32_t ParseDeviceKey(std::string_view text) {
+  text = Trim(text);
+  const size_t colon = text.find(':');
+  if (colon == std::string_view::npos || colon == 0 || colon > 4 || text.size() - colon - 1 == 0 ||
+      text.size() - colon - 1 > 4) {
+    return 0;
+  }
+  const auto hex = [](std::string_view digits, uint32_t* out) {
+    uint32_t value = 0;
+    for (char c : digits) {
+      value <<= 4;
+      if (c >= '0' && c <= '9')
+        value |= static_cast<uint32_t>(c - '0');
+      else if (c >= 'a' && c <= 'f')
+        value |= static_cast<uint32_t>(c - 'a' + 10);
+      else if (c >= 'A' && c <= 'F')
+        value |= static_cast<uint32_t>(c - 'A' + 10);
+      else
+        return false;
+    }
+    *out = value;
+    return true;
+  };
+  uint32_t vendor = 0, product = 0;
+  if (!hex(text.substr(0, colon), &vendor) || !hex(text.substr(colon + 1), &product)) {
+    return 0;
+  }
+  return (vendor << 16) | product;
+}
+
+std::string DeviceKeyText(uint32_t key) {
+  return fmt::format("{:04X}:{:04X}", key >> 16, key & 0xFFFF);
+}
+
+// "1DD2:100C/3" -> device and the rest ("3"); "3" -> device 0 and "3". False
+// for a device part that is not vendor:product.
+bool SplitDevice(std::string_view text, uint32_t* device, std::string_view* rest) {
+  const size_t slash = text.find('/');
+  if (slash == std::string_view::npos) {
+    *device = 0;
+    *rest = text;
+    return true;
+  }
+  *device = ParseDeviceKey(text.substr(0, slash));
+  *rest = text.substr(slash + 1);
+  return *device != 0;
+}
+
+// An axis moved at least this far from where it rested counts as pressed (a
+// quarter of its whole range, half of a centred pedal's travel).
+constexpr int kCaptureThreshold = 16000;
 
 }  // namespace
 
@@ -214,6 +268,8 @@ bool SDLWheel::OnJoystickAdded(SDL_JoystickID id) {
   // the pedals (an XInput wheel: left stick X and the two triggers).
   gamepad_ = SDL_IsGamepad(id) ? SDL_OpenGamepad(id) : nullptr;
   config_parsed_ = false;
+  extras_dirty_ = true;
+  centre_warned_ = 0;
 
   REXLOG_WARN(
       "wheel: \"{}\" (vendor {:04X}, product {:04X}) is player 1's steering wheel ({}): {} axes, "
@@ -226,6 +282,27 @@ bool SDLWheel::OnJoystickAdded(SDL_JoystickID id) {
 }
 
 bool SDLWheel::OnJoystickRemoved(SDL_JoystickID id) {
+  for (auto it = capture_.devices.begin(); it != capture_.devices.end(); ++it) {
+    if (it->id == id && !Owns(id)) {
+      if (it->opened)
+        SDL_CloseJoystick(it->joystick);
+      capture_.devices.erase(it);
+      capture_.best_device = -1;
+      capture_.best_axis = -1;
+      capture_.best_peak = 0;
+      capture_.crossed_ms = 0;
+      break;
+    }
+  }
+  for (auto it = extras_.begin(); it != extras_.end(); ++it) {
+    if (it->id == id) {
+      REXLOG_WARN("wheel: \"{}\" ({}) was unplugged", it->name, DeviceKeyText(it->key));
+      SDL_CloseJoystick(it->joystick);
+      extras_.erase(it);
+      extras_dirty_ = true;
+      break;
+    }
+  }
   if (!Owns(id)) {
     return false;
   }
@@ -235,6 +312,15 @@ bool SDLWheel::OnJoystickRemoved(SDL_JoystickID id) {
 }
 
 void SDLWheel::Close() {
+  if (capture_.active) {
+    CaptureFinish(WheelCaptureStatus::kCancelled);
+  }
+  for (Extra& extra : extras_) {
+    SDL_CloseJoystick(extra.joystick);
+  }
+  extras_.clear();
+  extras_dirty_ = true;
+  missing_logged_.clear();
   CloseHaptic();  // before the joystick it was opened from
   if (gamepad_) {
     SDL_CloseGamepad(gamepad_);
@@ -273,18 +359,43 @@ void SDLWheel::RefreshConfig() {
   buttons_text_ = buttons;
   config_parsed_ = true;
 
-  const auto parse_axis = [this](const char* setting, const std::string& text) {
+  const DeviceKey own_key = KeyOf(joystick_);
+  const auto parse_axis = [this, own_key](const char* setting, const std::string& text) {
     AxisSpec spec;
-    std::string value = Lower(Trim(text));
-    if (value.empty() || value == "auto") {
+    const std::string lowered = Lower(Trim(text));
+    if (lowered.empty() || lowered == "auto") {
       return spec;
     }
-    if (value.back() == '-' || value.back() == '+') {
+    std::string_view rest;
+    if (!SplitDevice(lowered, &spec.device, &rest)) {
+      REXLOG_WARN("wheel: {} = {}: the part before / is not a vendor:product id; using auto",
+                  setting, text);
+      return AxisSpec{};
+    }
+    if (spec.device == own_key) {
+      spec.device = 0;  // the wheel's own id: the wheel
+    }
+    std::string value(Trim(rest));
+    if (value.size() > 4 && value.compare(value.size() - 4, 4, "half") == 0) {
+      spec.half = true;
+      value = std::string(Trim(std::string_view(value).substr(0, value.size() - 4)));
+    }
+    if (!value.empty() && (value.back() == '-' || value.back() == '+')) {
       spec.direction = value.back() == '-' ? -1 : 1;
       value.pop_back();
     }
     const int index = ParseNumber(value);
-    if (index < 0 || index >= num_axes_) {
+    if (spec.half && spec.direction == 0) {
+      spec.direction = 1;
+    }
+    if (spec.device != 0) {
+      // Checked against the device once it is open (Device()).
+      if (index < 0) {
+        REXLOG_WARN("wheel: {} = {} has no axis number after the device; using auto", setting,
+                    text);
+        return AxisSpec{};
+      }
+    } else if (index < 0 || index >= num_axes_) {
       REXLOG_WARN("wheel: {} = {} is not one of this wheel's {} axes (0..{}); using auto", setting,
                   text, num_axes_, num_axes_ - 1);
       return AxisSpec{};
@@ -309,18 +420,146 @@ void SDLWheel::RefreshConfig() {
       continue;
     const size_t sep = pair.find_first_of(":=");
     const std::string_view key = sep == std::string_view::npos ? pair : pair.substr(0, sep);
-    const int number = sep == std::string_view::npos ? -1 : ParseNumber(pair.substr(sep + 1));
+    DeviceKey device = 0;
+    std::string_view number_text;
+    const bool device_ok =
+        sep != std::string_view::npos && SplitDevice(pair.substr(sep + 1), &device, &number_text);
+    const int number = device_ok ? ParseNumber(number_text) : -1;
     const auto slot = std::find(kButtonNames.begin(), kButtonNames.end(), key);
     if (slot == kButtonNames.end() || number < 0) {
-      REXLOG_WARN("wheel: wheel_buttons entry \"{}\" is not name:number with a known name", pair);
+      REXLOG_WARN(
+          "wheel: wheel_buttons entry \"{}\" is not name:number (or name:vendor:product/number) "
+          "with a known name",
+          pair);
       continue;
     }
-    button_map_.button[static_cast<size_t>(slot - kButtonNames.begin())] = number;
+    const size_t index = static_cast<size_t>(slot - kButtonNames.begin());
+    button_map_.button[index] = number;
+    button_map_.device[index] = device == own_key ? 0 : device;
   }
   has_h_shifter_ = false;
   for (size_t slot = kSlotGear1; slot <= kSlotGear6; ++slot) {
     has_h_shifter_ = has_h_shifter_ || button_map_.button[slot] >= 0;
   }
+  extras_dirty_ = true;
+  centre_warned_ = 0;
+}
+
+SDLWheel::DeviceKey SDLWheel::KeyOf(SDL_Joystick* joystick) const {
+  if (!joystick)
+    return 0;
+  return (static_cast<DeviceKey>(SDL_GetJoystickVendor(joystick)) << 16) |
+         SDL_GetJoystickProduct(joystick);
+}
+
+const SDLWheel::Extra* SDLWheel::FindExtra(DeviceKey key) const {
+  for (const Extra& extra : extras_) {
+    if (extra.key == key)
+      return &extra;
+  }
+  return nullptr;
+}
+
+SDL_Joystick* SDLWheel::Device(DeviceKey key, int* axes, int* buttons) const {
+  if (key == 0) {
+    if (axes)
+      *axes = num_axes_;
+    if (buttons)
+      *buttons = num_buttons_;
+    return joystick_;
+  }
+  const Extra* extra = FindExtra(key);
+  if (axes)
+    *axes = extra ? extra->axes : 0;
+  if (buttons)
+    *buttons = extra ? extra->buttons : 0;
+  return extra ? extra->joystick : nullptr;
+}
+
+// Pedals (or a shifter) on a USB cable of their own show up as a joystick of
+// their own. The settings name such a device by its vendor:product id, which
+// stays the same across restarts and plug orders; it is opened when it is
+// connected and named, and let go when no setting names it any more.
+void SDLWheel::SyncExtras() {
+  if (!extras_dirty_ || !joystick_) {
+    return;
+  }
+  extras_dirty_ = false;
+  std::vector<DeviceKey> wanted;
+  const auto want = [&wanted](DeviceKey key) {
+    if (key != 0 && std::find(wanted.begin(), wanted.end(), key) == wanted.end())
+      wanted.push_back(key);
+  };
+  for (const AxisSpec* spec : {&steering_spec_, &accelerator_spec_, &brake_spec_}) {
+    if (!spec->automatic)
+      want(spec->device);
+  }
+  for (size_t slot = 0; slot < kSlotCount; ++slot) {
+    if (button_map_.button[slot] >= 0)
+      want(button_map_.device[slot]);
+  }
+  for (auto it = extras_.begin(); it != extras_.end();) {
+    if (std::find(wanted.begin(), wanted.end(), it->key) == wanted.end()) {
+      REXLOG_WARN("wheel: \"{}\" ({}) is no longer named by a setting; let go", it->name,
+                  DeviceKeyText(it->key));
+      SDL_CloseJoystick(it->joystick);
+      it = extras_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  if (wanted.empty()) {
+    return;
+  }
+  int count = 0;
+  SDL_JoystickID* ids = SDL_GetJoysticks(&count);
+  for (DeviceKey key : wanted) {
+    if (FindExtra(key)) {
+      continue;
+    }
+    bool found = false;
+    for (int i = 0; ids && i < count && !found; ++i) {
+      const SDL_JoystickID id = ids[i];
+      if (id == instance_id_ || SDL_IsGamepad(id)) {
+        continue;
+      }
+      const DeviceKey candidate = (static_cast<DeviceKey>(SDL_GetJoystickVendorForID(id)) << 16) |
+                                  SDL_GetJoystickProductForID(id);
+      if (candidate != key) {
+        continue;
+      }
+      found = true;
+      SDL_Joystick* joystick = SDL_OpenJoystick(id);
+      if (!joystick) {
+        REXLOG_WARN("wheel: could not open \"{}\" ({}): {}", SDL_GetJoystickNameForID(id),
+                    DeviceKeyText(key), SDL_GetError());
+        break;
+      }
+      Extra extra;
+      extra.key = key;
+      extra.joystick = joystick;
+      extra.id = id;
+      const char* name = SDL_GetJoystickName(joystick);
+      extra.name = name ? name : "";
+      extra.axes = SDL_GetNumJoystickAxes(joystick);
+      extra.buttons = SDL_GetNumJoystickButtons(joystick);
+      REXLOG_WARN(
+          "wheel: \"{}\" ({}) opened beside the wheel, as a setting names it: {} axes, {} buttons",
+          extra.name, DeviceKeyText(key), extra.axes, extra.buttons);
+      extras_.push_back(std::move(extra));
+      missing_logged_.erase(std::remove(missing_logged_.begin(), missing_logged_.end(), key),
+                            missing_logged_.end());
+    }
+    if (!found &&
+        std::find(missing_logged_.begin(), missing_logged_.end(), key) == missing_logged_.end()) {
+      missing_logged_.push_back(key);
+      REXLOG_WARN(
+          "wheel: a setting names device {}, which is not connected (or is a gamepad): what is "
+          "set on it reads as released until it is plugged in",
+          DeviceKeyText(key));
+    }
+  }
+  SDL_free(ids);
 }
 
 float SDLWheel::ReadSteering() const {
@@ -328,9 +567,12 @@ float SDLWheel::ReadSteering() const {
   if (steering_spec_.automatic && gamepad_) {
     value = SDL_GetGamepadAxis(gamepad_, SDL_GAMEPAD_AXIS_LEFTX);
   } else {
+    int axes = 0;
+    SDL_Joystick* joystick =
+        Device(steering_spec_.automatic ? 0 : steering_spec_.device, &axes, nullptr);
     const int index = steering_spec_.automatic ? 0 : steering_spec_.index;
-    if (index < num_axes_)
-      value = SDL_GetJoystickAxis(joystick_, index);
+    if (joystick && index < axes)
+      value = SDL_GetJoystickAxis(joystick, index);
   }
   float steering = std::clamp(static_cast<float>(value) / 32767.0f, -1.0f, 1.0f);
   return steering_spec_.direction < 0 ? -steering : steering;
@@ -341,32 +583,59 @@ float SDLWheel::ReadSteering() const {
 // wheels rest at the TOP of that range, some at the bottom: unless the setting
 // says which, the value the axis first reported decides (a pedal is released
 // when the game starts), and until it has reported anything the pedal reads 0.
-float SDLWheel::ReadPedal(const AxisSpec& spec, int default_index,
-                          SDL_GamepadAxis mapped_axis) const {
+//
+// A pedal that rests at the CENTRE of its range (a "half" setting: some pedal
+// sets, and the two halves of a combined-pedals axis) is read from the centre
+// toward the end the setting names. On auto nothing can tell such a pedal from
+// one that was half pressed when the game started, so auto keeps the rule
+// above and says once in the log which setting to change.
+float SDLWheel::ReadPedal(const AxisSpec& spec, int default_index, SDL_GamepadAxis mapped_axis,
+                          const char* setting) {
   if (spec.automatic && gamepad_) {
     return std::clamp(static_cast<float>(SDL_GetGamepadAxis(gamepad_, mapped_axis)) / 32767.0f,
                       0.0f, 1.0f);
   }
+  int axes = 0;
+  SDL_Joystick* joystick = Device(spec.automatic ? 0 : spec.device, &axes, nullptr);
   const int index = spec.automatic ? default_index : spec.index;
-  if (index < 0 || index >= num_axes_) {
+  if (!joystick || index < 0 || index >= axes) {
     return 0.0f;
+  }
+  const float value = static_cast<float>(SDL_GetJoystickAxis(joystick, index));
+  if (spec.half) {
+    const float pressed = spec.direction < 0 ? -value / 32768.0f : value / 32767.0f;
+    return std::clamp(pressed, 0.0f, 1.0f);
   }
   int direction = spec.direction;
   if (direction == 0) {
     Sint16 first = 0;
-    if (!SDL_GetJoystickAxisInitialState(joystick_, index, &first)) {
+    if (!SDL_GetJoystickAxisInitialState(joystick, index, &first)) {
       return 0.0f;
     }
     direction = first < -16384 ? 1 : -1;
+    if (first >= -16384 && first <= 16384 && index < 32 && !(centre_warned_ & (1u << index))) {
+      centre_warned_ |= 1u << index;
+      REXLOG_WARN(
+          "wheel: {} is on auto and axis {} first reported {}, near the middle of its range. It "
+          "is read as a pedal that rests at the top, so it may read half pressed. Assign the "
+          "pedal by pressing it in the settings (F4), or set {} to {}- (rests at the top), {}+ "
+          "(rests at the bottom) or {}+half (rests at the centre)",
+          setting, index, first, setting, index, index, index);
+    }
   }
-  const float value = static_cast<float>(SDL_GetJoystickAxis(joystick_, index));
   const float pressed =
       direction > 0 ? (value + 32768.0f) / 65535.0f : (32767.0f - value) / 65535.0f;
   return std::clamp(pressed, 0.0f, 1.0f);
 }
 
-bool SDLWheel::RawButton(int number) const {
-  return number >= 0 && number < num_buttons_ && SDL_GetJoystickButton(joystick_, number);
+bool SDLWheel::RawButton(size_t slot) const {
+  const int number = button_map_.button[slot];
+  if (number < 0) {
+    return false;
+  }
+  int buttons = 0;
+  SDL_Joystick* joystick = Device(button_map_.device[slot], nullptr, &buttons);
+  return joystick && number < buttons && SDL_GetJoystickButton(joystick, number);
 }
 
 SDLWheel::Inputs SDLWheel::ReadInputs() const {
@@ -399,7 +668,7 @@ SDLWheel::Inputs SDLWheel::ReadInputs() const {
   }
 
   for (size_t slot = 0; slot < kSlotXButton.size(); ++slot) {
-    if (RawButton(button_map_.button[slot]))
+    if (RawButton(slot))
       inputs.xbuttons |= kSlotXButton[slot];
   }
   if (num_hats_ > 0) {
@@ -413,10 +682,10 @@ SDLWheel::Inputs SDLWheel::ReadInputs() const {
     if (hat & SDL_HAT_RIGHT)
       inputs.xbuttons |= X_INPUT_GAMEPAD_DPAD_RIGHT;
   }
-  inputs.shift_up = RawButton(button_map_.button[kSlotShiftUp]);
-  inputs.shift_down = RawButton(button_map_.button[kSlotShiftDown]);
+  inputs.shift_up = RawButton(kSlotShiftUp);
+  inputs.shift_down = RawButton(kSlotShiftDown);
   for (size_t slot = kSlotGear1; slot <= kSlotGear6; ++slot) {
-    if (RawButton(button_map_.button[slot])) {
+    if (RawButton(slot)) {
       inputs.gear = static_cast<uint8_t>(slot - kSlotGear1 + 1);
       break;
     }
@@ -440,9 +709,11 @@ bool SDLWheel::GetState(WheelState* out) {
     return true;
   }
   RefreshConfig();
+  SyncExtras();
   out->steering = ReadSteering();
-  out->accelerator = ReadPedal(accelerator_spec_, 1, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER);
-  out->brake = ReadPedal(brake_spec_, 2, SDL_GAMEPAD_AXIS_LEFT_TRIGGER);
+  out->accelerator =
+      ReadPedal(accelerator_spec_, 1, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, "wheel_accelerator_axis");
+  out->brake = ReadPedal(brake_spec_, 2, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, "wheel_brake_axis");
   const Inputs inputs = ReadInputs();
   out->shift_up = inputs.shift_up;
   out->shift_down = inputs.shift_down;
@@ -459,6 +730,7 @@ uint16_t SDLWheel::Buttons() {
     return 0;
   }
   RefreshConfig();
+  SyncExtras();
   return ReadInputs().xbuttons;
 }
 
@@ -481,6 +753,17 @@ void SDLWheel::LogInputs(const WheelState& state, const Inputs& inputs) {
   }
   if (num_hats_ > 0)
     line += fmt::format(" hat {}", SDL_GetJoystickHat(joystick_, 0));
+  for (const Extra& extra : extras_) {
+    line += fmt::format(" | {} axes", DeviceKeyText(extra.key));
+    for (int axis = 0; axis < extra.axes; ++axis) {
+      line += fmt::format(" {}:{}", axis, (SDL_GetJoystickAxis(extra.joystick, axis) / 256) * 256);
+    }
+    line += " buttons";
+    for (int button = 0; button < extra.buttons; ++button) {
+      if (SDL_GetJoystickButton(extra.joystick, button))
+        line += fmt::format(" {}", button);
+    }
+  }
   line += fmt::format(
       " -> steering {:+.2f} accelerator {:.2f} brake {:.2f} shift {} gear {} pad buttons {:04X}",
       state.steering, state.accelerator, state.brake,
@@ -494,6 +777,377 @@ void SDLWheel::LogInputs(const WheelState& state, const Inputs& inputs) {
   last_log_line_ = line;
   last_log_ms_ = now;
   REXLOG_WARN("wheel: {}", line);
+}
+
+// ── Setting the wheel up from a settings screen ─────────────────────────────
+
+WheelAxisInfo SDLWheel::DescribeAxis(const AxisSpec& spec, int default_index, bool pedal) const {
+  WheelAxisInfo info;
+  info.automatic = spec.automatic;
+  if (spec.automatic && gamepad_) {
+    info.mapped = true;
+    info.direction = 1;
+    return info;
+  }
+  info.index = spec.automatic ? default_index : spec.index;
+  info.half = spec.half;
+  info.direction = spec.direction;
+  info.on_wheel = spec.automatic || spec.device == 0;
+  if (!info.on_wheel) {
+    info.vendor = static_cast<uint16_t>(spec.device >> 16);
+    info.product = static_cast<uint16_t>(spec.device & 0xFFFF);
+    const Extra* extra = FindExtra(spec.device);
+    info.device_connected = extra != nullptr;
+    info.device_name = extra ? extra->name : std::string();
+  }
+  if (info.direction == 0) {
+    if (!pedal) {
+      info.direction = 1;
+    } else if (info.index >= 0 && info.index < num_axes_) {
+      Sint16 first = 0;
+      if (SDL_GetJoystickAxisInitialState(joystick_, info.index, &first)) {
+        info.direction = first < -16384 ? 1 : -1;
+        info.centre_guess = first >= -16384 && first <= 16384;
+      }
+    }
+  }
+  return info;
+}
+
+std::string SDLWheel::EffectiveButtons() const {
+  std::array<int, kSlotCount> raw;
+  std::array<DeviceKey, kSlotCount> device;
+  raw.fill(-1);
+  device.fill(0);
+  if (buttons_automatic_ && gamepad_) {
+    // SDL's gamepad mapping says which joystick button each named button is.
+    static constexpr std::pair<SDL_GamepadButton, size_t> kMapped[] = {
+        {SDL_GAMEPAD_BUTTON_SOUTH, kSlotA},          {SDL_GAMEPAD_BUTTON_EAST, kSlotB},
+        {SDL_GAMEPAD_BUTTON_WEST, kSlotX},           {SDL_GAMEPAD_BUTTON_NORTH, kSlotY},
+        {SDL_GAMEPAD_BUTTON_START, kSlotStart},      {SDL_GAMEPAD_BUTTON_BACK, kSlotBack},
+        {SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, kSlotLB}, {SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, kSlotRB},
+        {SDL_GAMEPAD_BUTTON_LEFT_STICK, kSlotLS},    {SDL_GAMEPAD_BUTTON_RIGHT_STICK, kSlotRS},
+        {SDL_GAMEPAD_BUTTON_DPAD_UP, kSlotUp},       {SDL_GAMEPAD_BUTTON_DPAD_DOWN, kSlotDown},
+        {SDL_GAMEPAD_BUTTON_DPAD_LEFT, kSlotLeft},   {SDL_GAMEPAD_BUTTON_DPAD_RIGHT, kSlotRight},
+    };
+    int count = 0;
+    SDL_GamepadBinding** bindings = SDL_GetGamepadBindings(gamepad_, &count);
+    for (int i = 0; bindings && i < count; ++i) {
+      const SDL_GamepadBinding* binding = bindings[i];
+      if (binding->input_type != SDL_GAMEPAD_BINDTYPE_BUTTON ||
+          binding->output_type != SDL_GAMEPAD_BINDTYPE_BUTTON) {
+        continue;
+      }
+      for (const auto& [button, slot] : kMapped) {
+        if (binding->output.button == button)
+          raw[slot] = binding->input.button;
+      }
+    }
+    SDL_free(bindings);
+    // The paddles of an Xbox wheel are its shoulder buttons (ReadInputs).
+    raw[kSlotShiftUp] = raw[kSlotRB];
+    raw[kSlotShiftDown] = raw[kSlotLB];
+  } else {
+    raw = button_map_.button;
+    device = button_map_.device;
+  }
+  std::string text;
+  for (size_t slot = 0; slot < kSlotCount; ++slot) {
+    if (raw[slot] < 0)
+      continue;
+    if (!text.empty())
+      text += ' ';
+    text +=
+        fmt::format("{}:{}{}", kButtonNames[slot],
+                    device[slot] ? DeviceKeyText(device[slot]) + "/" : std::string(), raw[slot]);
+  }
+  return text;
+}
+
+bool SDLWheel::GetSetupInfo(WheelSetupInfo* out) {
+  if (!out || !has_device()) {
+    return false;
+  }
+  *out = WheelSetupInfo{};
+  out->enabled = true;
+  out->has_device = true;
+  RefreshConfig();
+  SyncExtras();
+  out->name = name_;
+  out->vendor = SDL_GetJoystickVendor(joystick_);
+  out->product = SDL_GetJoystickProduct(joystick_);
+  out->axes = num_axes_;
+  out->buttons = num_buttons_;
+  out->gamepad_mapping = gamepad_ != nullptr;
+  out->steering = ReadSteering();
+  out->accelerator =
+      ReadPedal(accelerator_spec_, 1, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, "wheel_accelerator_axis");
+  out->brake = ReadPedal(brake_spec_, 2, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, "wheel_brake_axis");
+  out->steering_axis = DescribeAxis(steering_spec_, 0, false);
+  out->accelerator_axis = DescribeAxis(accelerator_spec_, 1, true);
+  out->brake_axis = DescribeAxis(brake_spec_, 2, true);
+  out->buttons_auto = buttons_automatic_;
+  out->buttons_map = EffectiveButtons();
+  const Inputs inputs = ReadInputs();
+  for (size_t slot = 0; slot < kSlotXButton.size(); ++slot) {
+    if (inputs.xbuttons & kSlotXButton[slot])
+      out->names_held |= 1u << slot;
+  }
+  if (inputs.shift_up)
+    out->names_held |= 1u << kSlotShiftUp;
+  if (inputs.shift_down)
+    out->names_held |= 1u << kSlotShiftDown;
+  if (inputs.gear > 0)
+    out->names_held |= 1u << (kSlotGear1 + inputs.gear - 1);
+  for (int button = 0; button < num_buttons_; ++button) {
+    if (SDL_GetJoystickButton(joystick_, button)) {
+      if (!out->raw_held.empty())
+        out->raw_held += ' ';
+      out->raw_held += std::to_string(button);
+    }
+  }
+  int count = 0;
+  SDL_JoystickID* ids = SDL_GetJoysticks(&count);
+  for (int i = 0; ids && i < count; ++i) {
+    if (ids[i] == instance_id_ || SDL_IsGamepad(ids[i]))
+      continue;
+    const char* name = SDL_GetJoystickNameForID(ids[i]);
+    out->other_devices.push_back(fmt::format("{} ({:04X}:{:04X})", name ? name : "?",
+                                             SDL_GetJoystickVendorForID(ids[i]),
+                                             SDL_GetJoystickProductForID(ids[i])));
+  }
+  SDL_free(ids);
+  return true;
+}
+
+void SDLWheel::CaptureFinish(WheelCaptureStatus status) {
+  for (CaptureDevice& device : capture_.devices) {
+    if (device.opened)
+      SDL_CloseJoystick(device.joystick);
+  }
+  capture_.devices.clear();
+  capture_.active = false;
+  capture_.result.status = status;
+  capture_.result.kind = capture_.kind;
+  capture_.result_pending = true;
+  if (status == WheelCaptureStatus::kTimedOut) {
+    REXLOG_WARN("wheel: setup: nothing was pressed in {:.0f} s; given up", kWheelCaptureSeconds);
+  } else if (status == WheelCaptureStatus::kCancelled) {
+    REXLOG_WARN("wheel: setup: the wheel went away; given up");
+  }
+}
+
+void SDLWheel::CaptureCancel() {
+  if (!capture_.active) {
+    return;
+  }
+  for (CaptureDevice& device : capture_.devices) {
+    if (device.opened)
+      SDL_CloseJoystick(device.joystick);
+  }
+  capture_.devices.clear();
+  capture_.active = false;
+  capture_.result_pending = false;
+  REXLOG_WARN("wheel: setup: cancelled");
+}
+
+bool SDLWheel::CaptureStart(WheelCaptureKind kind) {
+  if (!has_device()) {
+    return false;
+  }
+  CaptureCancel();
+  capture_ = Capture{};
+  capture_.active = true;
+  capture_.kind = kind;
+  capture_.start_ms = SDL_GetTicks();
+  const auto add = [this](SDL_Joystick* joystick, SDL_JoystickID id, bool opened) {
+    CaptureDevice device;
+    device.joystick = joystick;
+    device.opened = opened;
+    device.id = id;
+    device.vendor = SDL_GetJoystickVendor(joystick);
+    device.product = SDL_GetJoystickProduct(joystick);
+    device.key = joystick == joystick_ ? 0 : KeyOf(joystick);
+    const char* name = SDL_GetJoystickName(joystick);
+    device.name = name ? name : "";
+    const int axes = std::max(SDL_GetNumJoystickAxes(joystick), 0);
+    const int buttons = std::max(SDL_GetNumJoystickButtons(joystick), 0);
+    for (int axis = 0; axis < axes; ++axis) {
+      const int value = SDL_GetJoystickAxis(joystick, axis);
+      device.rest.push_back(value);
+      device.low.push_back(value);
+      device.high.push_back(value);
+      device.peak_value.push_back(value);
+    }
+    for (int button = 0; button < buttons; ++button) {
+      device.held_at_start.push_back(SDL_GetJoystickButton(joystick, button) ? 1 : 0);
+    }
+    capture_.devices.push_back(std::move(device));
+  };
+  add(joystick_, instance_id_, false);
+  int count = 0;
+  SDL_JoystickID* ids = SDL_GetJoysticks(&count);
+  for (int i = 0; ids && i < count; ++i) {
+    if (ids[i] == instance_id_ || SDL_IsGamepad(ids[i]))
+      continue;
+    if (SDL_Joystick* joystick = SDL_OpenJoystick(ids[i])) {
+      add(joystick, ids[i], true);
+    }
+  }
+  SDL_free(ids);
+  std::string names;
+  for (const CaptureDevice& device : capture_.devices) {
+    names += fmt::format("{}\"{}\" ({:04X}:{:04X}, {} axes, {} buttons)", names.empty() ? "" : ", ",
+                         device.name, device.vendor, device.product, device.rest.size(),
+                         device.held_at_start.size());
+  }
+  static constexpr const char* kWhat[] = {"steering (turn right)", "a pedal (press it down)",
+                                          "a button"};
+  REXLOG_WARN("wheel: setup: waiting for {} on {}", kWhat[static_cast<int>(kind)], names);
+  return true;
+}
+
+// One look at the devices a capture watches.
+void SDLWheel::CaptureStep() {
+  const uint64_t now = SDL_GetTicks();
+  const uint64_t elapsed = now - capture_.start_ms;
+  if (elapsed >= static_cast<uint64_t>(kWheelCaptureSeconds * 1000.0f)) {
+    CaptureFinish(WheelCaptureStatus::kTimedOut);
+    return;
+  }
+  // A device opened for the capture may report its first values a moment
+  // after it was opened: where it rests is read again until then.
+  constexpr uint64_t kSettleMs = 300;
+  const bool settling = elapsed < kSettleMs;
+  WheelCaptureResult& result = capture_.result;
+  result = WheelCaptureResult{};
+
+  const auto finish = [&](const CaptureDevice& device, int index, int direction, bool half) {
+    result.index = index;
+    result.direction = direction;
+    result.half = half;
+    result.on_wheel = device.joystick == joystick_;
+    result.vendor = device.vendor;
+    result.product = device.product;
+    result.device_name = device.name;
+    const std::string prefix =
+        result.on_wheel ? std::string() : DeviceKeyText(device.key) + std::string("/");
+    switch (capture_.kind) {
+      case WheelCaptureKind::kSteering:
+        result.setting = fmt::format("{}{}{}", prefix, index, direction < 0 ? "-" : "");
+        break;
+      case WheelCaptureKind::kPedal:
+        result.setting =
+            fmt::format("{}{}{}{}", prefix, index, direction < 0 ? "-" : "+", half ? "half" : "");
+        break;
+      case WheelCaptureKind::kButton:
+        result.setting = fmt::format("{}{}", prefix, index);
+        break;
+    }
+    REXLOG_WARN("wheel: setup: {} {} on \"{}\" ({:04X}:{:04X}){} -> setting {}",
+                capture_.kind == WheelCaptureKind::kButton ? "button" : "axis", index, device.name,
+                device.vendor, device.product,
+                capture_.kind == WheelCaptureKind::kButton
+                    ? std::string()
+                    : fmt::format(", rested at {}, moved {}{}", device.rest[index],
+                                  direction > 0 ? "up" : "down", half ? " from the centre" : ""),
+                result.setting);
+    CaptureFinish(WheelCaptureStatus::kDone);
+  };
+
+  if (capture_.kind == WheelCaptureKind::kButton) {
+    for (CaptureDevice& device : capture_.devices) {
+      for (size_t button = 0; button < device.held_at_start.size(); ++button) {
+        const bool down = SDL_GetJoystickButton(device.joystick, static_cast<int>(button));
+        if (settling || device.held_at_start[button]) {
+          // Held when the capture began: it counts once it has been let go.
+          device.held_at_start[button] = down ? 1 : 0;
+          continue;
+        }
+        if (down) {
+          finish(device, static_cast<int>(button), 0, false);
+          return;
+        }
+      }
+    }
+    return;
+  }
+
+  // An axis: the one that moved furthest from where it rested wins, once that
+  // is far enough and the player has let go again (or held it a moment).
+  const int threshold = capture_.kind == WheelCaptureKind::kSteering ? 3000 : kCaptureThreshold;
+  for (size_t d = 0; d < capture_.devices.size(); ++d) {
+    CaptureDevice& device = capture_.devices[d];
+    for (size_t axis = 0; axis < device.rest.size(); ++axis) {
+      const int value = SDL_GetJoystickAxis(device.joystick, static_cast<int>(axis));
+      if (settling) {
+        device.rest[axis] = device.low[axis] = device.high[axis] = device.peak_value[axis] = value;
+        continue;
+      }
+      device.low[axis] = std::min(device.low[axis], value);
+      device.high[axis] = std::max(device.high[axis], value);
+      const int distance = std::abs(value - device.rest[axis]);
+      if (distance > std::abs(device.peak_value[axis] - device.rest[axis])) {
+        device.peak_value[axis] = value;
+      }
+      if (distance > capture_.best_peak) {
+        capture_.best_peak = distance;
+        capture_.best_device = static_cast<int>(d);
+        capture_.best_axis = static_cast<int>(axis);
+      }
+    }
+  }
+  if (settling || capture_.best_device < 0 || capture_.best_peak < threshold) {
+    return;
+  }
+  if (capture_.crossed_ms == 0) {
+    capture_.crossed_ms = now;
+  }
+  const CaptureDevice& device = capture_.devices[capture_.best_device];
+  const int axis = capture_.best_axis;
+  const int now_distance = std::abs(SDL_GetJoystickAxis(device.joystick, axis) - device.rest[axis]);
+  if (now_distance * 10 > capture_.best_peak * 3 && now - capture_.crossed_ms < 1500) {
+    return;  // still pressed: wait for it to be let go, or a moment more
+  }
+  const int rest = device.rest[axis];
+  const int direction = device.peak_value[axis] > rest ? 1 : -1;
+  // A pedal that rested near the centre and never went past it to the other
+  // end is read from the centre (a pedal set that rests there, or half of a
+  // combined-pedals axis). One whose rest was misread as the centre (a device
+  // that had not reported yet) shows its real rest at the other end on release.
+  bool half = false;
+  if (capture_.kind == WheelCaptureKind::kPedal && rest >= -16384 && rest <= 16384) {
+    half = direction > 0 ? device.low[axis] >= -16384 : device.high[axis] <= 16384;
+  }
+  finish(device, axis, direction, half);
+}
+
+bool SDLWheel::CapturePoll(WheelCaptureResult* out) {
+  if (capture_.active) {
+    if (!has_device()) {
+      CaptureFinish(WheelCaptureStatus::kCancelled);
+    } else {
+      CaptureStep();
+    }
+  }
+  if (capture_.result_pending) {
+    capture_.result_pending = false;
+    if (out)
+      *out = capture_.result;
+    return true;
+  }
+  if (!capture_.active) {
+    return false;
+  }
+  if (out) {
+    *out = WheelCaptureResult{};
+    out->status = WheelCaptureStatus::kWaiting;
+    out->kind = capture_.kind;
+    out->seconds_left =
+        std::max(0.0f, kWheelCaptureSeconds -
+                           static_cast<float>(SDL_GetTicks() - capture_.start_ms) / 1000.0f);
+  }
+  return true;
 }
 
 // ── Force feedback ───────────────────────────────────────────────────────────

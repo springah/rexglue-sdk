@@ -143,6 +143,13 @@ inline const Script& Get() {
 
 }  // namespace pad_script_detail
 
+// The moment the script's seconds count from (its first read). Other scripted
+// test inputs (REX_FAKE_JOYSTICK_SCRIPT) count from it too, so one timeline
+// lines up with the other.
+inline std::chrono::steady_clock::time_point PadScriptClockStart() {
+  return pad_script_detail::Get().t0;
+}
+
 // A script was given: player 1 has a (scripted) pad.
 inline bool PadScriptOn() {
   return !pad_script_detail::Get().steps.empty();
