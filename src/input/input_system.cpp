@@ -398,6 +398,24 @@ void InputSystem::WheelCaptureCancel(uint32_t user_index) {
   }
 }
 
+bool InputSystem::GetWheelFFTestInfo(uint32_t user_index, WheelFFTestInfo* out) {
+  for (auto& driver : drivers_) {
+    if (driver->GetWheelFFTestInfo(user_index, out)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool InputSystem::WheelFFTest(uint32_t user_index, WheelFFTestKind kind) {
+  for (auto& driver : drivers_) {
+    if (driver->WheelFFTest(user_index, kind)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 std::unique_ptr<InputSystem> CreateDefaultInputSystem(bool tool_mode) {
   auto input = std::make_unique<InputSystem>(nullptr);
 

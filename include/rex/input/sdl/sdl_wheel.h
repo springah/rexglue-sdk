@@ -75,6 +75,11 @@ class SDLWheel {
   bool CapturePoll(WheelCaptureResult* out);
   void CaptureCancel();
 
+  // Force-feedback tests from a settings screen (rex/input/wheel.h). False
+  // without a wheel; FFTest is false when nothing was sent.
+  bool GetFFTestInfo(WheelFFTestInfo* out);
+  bool FFTest(WheelFFTestKind kind);
+
  private:
   // A device besides the wheel: 0 = the wheel, else vendor << 16 | product.
   using DeviceKey = uint32_t;
@@ -148,6 +153,11 @@ class SDLWheel {
   SDL_Gamepad* gamepad_ = nullptr;  // the same device, when SDL has a gamepad mapping for it
   SDL_JoystickID instance_id_ = 0;
   std::string name_;
+  // The pedal axes auto reads on a plain joystick (kPedalLayouts in the .cpp),
+  // and why, for the log.
+  int auto_accelerator_ = 1;
+  int auto_brake_ = 2;
+  std::string auto_pedals_why_;
   int num_axes_ = 0;
   int num_buttons_ = 0;
   int num_hats_ = 0;
@@ -196,6 +206,13 @@ class SDLWheel {
   // The title's effect as an SDL effect at `scale` (0..1) of its strength.
   // False for a type that has no SDL counterpart. `what` gets a description.
   bool Translate(const FFEffect& def, float scale, SDL_HapticEffect* out, std::string* what) const;
+  // A sideways push as SDL's level on the steering axis: `rightward` -1..1,
+  // + = the rim turns to the right. The one place that decides the sign, for
+  // the title's pushes and the tests alike (wheel_force_feedback_flip_push).
+  Sint16 PushLevel(float rightward) const;
+  // The test running, if any, ended: removed from the device, gain given back.
+  void EndTest(const char* why);
+  void TestTick();
   bool DeviceHasType(const SDL_HapticEffect& effect) const;
   // The title's gain times the player's strength setting, 0..1.
   float GainFraction() const;
@@ -219,8 +236,21 @@ class SDLWheel {
   uint32_t gain_ = kFFGainMax;
   int device_gain_percent_ = -1;    // last SDL_SetHapticGain, -1 = none yet
   float applied_fraction_ = -1.0f;  // GainFraction() when gain was last applied
-  bool applied_reverse_ = false;    // wheel_force_feedback_reverse when the effects were last built
+  bool applied_flip_ = false;  // wheel_force_feedback_flip_push when the effects were last built
   uint32_t ff_log_lines_ = 0;
+  std::string haptic_why_not_;  // a wheel without force feedback: why, for a settings screen
+  bool retired_reverse_said_ = false;
+
+  // The force-feedback test a settings screen started (FFTest).
+  struct Test {
+    bool active = false;
+    WheelFFTestKind kind = WheelFFTestKind::kStop;
+    int sdl_id = -1;          // on the device; -1 = none (dry run, refused)
+    bool holds_gain = false;  // the device gain is the test's until it ends
+    uint64_t end_ms = 0;
+  };
+  Test test_;
+  std::string test_last_;
 };
 
 }  // namespace rex::input::sdl

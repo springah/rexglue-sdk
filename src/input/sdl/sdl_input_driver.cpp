@@ -298,6 +298,24 @@ void SDLInputDriver::WheelCaptureCancel(uint32_t user_index) {
   wheel_.CaptureCancel();
 }
 
+// Force-feedback tests from a settings screen: the render thread, under the
+// same lock as the title's force-feedback calls.
+bool SDLInputDriver::GetWheelFFTestInfo(uint32_t user_index, WheelFFTestInfo* out) {
+  if (!WheelReachable(user_index)) {
+    return false;
+  }
+  auto guard = DrainAndLock();
+  return wheel_.GetFFTestInfo(out);
+}
+
+bool SDLInputDriver::WheelFFTest(uint32_t user_index, WheelFFTestKind kind) {
+  if (!WheelReachable(user_index)) {
+    return false;
+  }
+  auto guard = DrainAndLock();
+  return wheel_.FFTest(kind);
+}
+
 X_RESULT SDLInputDriver::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
 #if REX_PLATFORM_MAC
   if (!CanServiceInputRequest(sdl_events_initialized_, SDL_Gamepad_initialized_)) {

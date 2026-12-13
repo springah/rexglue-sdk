@@ -112,6 +112,36 @@ struct WheelSetupInfo {
   std::vector<std::string> other_devices;
 };
 
+// ── Force-feedback tests (a settings screen) ──
+// A player presses a button and the wheel plays one known force, so a report
+// can say what the wheel really did. A test makes an effect of its own (the
+// title's effects are left as they are) and removes it when it is over. See
+// InputSystem::WheelFFTest.
+enum class WheelFFTestKind : uint8_t {
+  kSpring,     // centring spring at full strength, about 3 seconds
+  kPushLeft,   // a constant force that should turn the rim to the left, about 1 second
+  kPushRight,  // the same to the right
+  kStop,       // end a test now
+};
+inline constexpr float kWheelFFTestSpringSeconds = 3.0f;
+inline constexpr float kWheelFFTestPushSeconds = 1.0f;
+
+struct WheelFFTestInfo {
+  // A test can be sent: a wheel with force feedback that could be opened, or
+  // the dry run (wheel_dry_run), where a test is logged and nothing is sent.
+  bool available = false;
+  bool dry_run = false;
+  std::string why_not;         // !available: why, in a sentence
+  std::string effects;         // the effect types the wheel offers, "constant force, spring, ..."
+  bool enabled = true;         // wheel_force_feedback is on (off: a test sends nothing)
+  bool flip_push = false;      // wheel_force_feedback_flip_push: the pushes are turned around
+  int strength_percent = 100;  // wheel_force_feedback_strength
+  bool playing = false;        // a test is running
+  WheelFFTestKind playing_kind = WheelFFTestKind::kStop;
+  float seconds_left = 0.0f;
+  std::string last;  // what the last test sent and what the wheel answered
+};
+
 struct WheelState {
   float steering = 0.0f;     // -1 (full left) .. +1 (full right), over the whole rotation
   float accelerator = 0.0f;  // 0 (released) .. 1

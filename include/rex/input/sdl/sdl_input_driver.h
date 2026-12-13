@@ -57,6 +57,8 @@ class SDLInputDriver final : public InputDriver, public rex::ui::WindowListener 
   bool WheelCaptureStart(uint32_t user_index, WheelCaptureKind kind) override;
   bool WheelCapturePoll(uint32_t user_index, WheelCaptureResult* out) override;
   void WheelCaptureCancel(uint32_t user_index) override;
+  bool GetWheelFFTestInfo(uint32_t user_index, WheelFFTestInfo* out) override;
+  bool WheelFFTest(uint32_t user_index, WheelFFTestKind kind) override;
 
  private:
   struct ControllerState {

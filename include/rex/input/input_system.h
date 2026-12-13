@@ -86,6 +86,10 @@ class InputSystem : public system::IInputSystem {
   // False (and `out` kNone) when no driver has a capture to report.
   bool WheelCapturePoll(uint32_t user_index, WheelCaptureResult* out);
   void WheelCaptureCancel(uint32_t user_index);
+  // Force-feedback tests (InputDriver::GetWheelFFTestInfo / WheelFFTest), from
+  // the UI's render thread too.
+  bool GetWheelFFTestInfo(uint32_t user_index, WheelFFTestInfo* out);
+  bool WheelFFTest(uint32_t user_index, WheelFFTestKind kind);
 
  private:
   X_RESULT MergeState(uint32_t user_index, X_INPUT_STATE* out_state, bool raw);

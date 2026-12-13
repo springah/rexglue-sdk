@@ -88,6 +88,14 @@ class InputDriver {
     return false;
   }
   virtual void WheelCaptureCancel(uint32_t /*user_index*/) {}
+  // Force-feedback tests. GetWheelFFTestInfo: false when there is no wheel at
+  // all; true with out->available false for a wheel without force feedback.
+  virtual bool GetWheelFFTestInfo(uint32_t /*user_index*/, WheelFFTestInfo* /*out*/) {
+    return false;
+  }
+  // Start a test (one running is ended first), or kStop. False when nothing
+  // was sent; GetWheelFFTestInfo's `last` says why.
+  virtual bool WheelFFTest(uint32_t /*user_index*/, WheelFFTestKind /*kind*/) { return false; }
 
   virtual void OnWindowAvailable(rex::ui::Window* /*window*/) {}
 
