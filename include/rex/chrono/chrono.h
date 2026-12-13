@@ -116,8 +116,11 @@ using XSystemClock = detail::NtSystemClock<detail::Domain::Guest>;
 
 namespace std::chrono {
 
-#ifdef __APPLE__
-// Apple libc++ does not expose clock_time_conversion or clock_cast.
+#if defined(__APPLE__) || \
+    (defined(_LIBCPP_VERSION) && (!defined(__cpp_lib_chrono) || __cpp_lib_chrono < 201907L))
+// Apple libc++ does not expose clock_time_conversion or clock_cast, and
+// neither does LLVM's libc++ up to at least 20 (used by the Linux build made
+// in an Ubuntu 22.04 userland, scripts/build_appimage_jammy.sh in the port).
 template <class, class>
 struct clock_time_conversion {};
 
