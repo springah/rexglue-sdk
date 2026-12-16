@@ -337,6 +337,27 @@ X_RESULT SDLInputDriver::GetState(uint32_t user_index, X_INPUT_STATE* out_state)
   auto guard = DrainAndLock();
 
   auto controller = GetControllerState(user_index);
+  // REX_PAD_SENSOR_PROBE=1 (see OnControllerDeviceAddedLocked): forty readings
+  // of the pad's motion sensors, one every 120 calls.
+  if (controller && controller->sdl) {
+    static const bool probe = [] {
+      const char* p = std::getenv("REX_PAD_SENSOR_PROBE");
+      return p != nullptr && p[0] == '1';
+    }();
+    static uint32_t calls = 0;
+    static uint32_t said = 0;
+    if (probe && said < 40 && (++calls % 120) == 0) {
+      float g[3] = {}, a[3] = {};
+      const bool got_g = SDL_GetGamepadSensorData(controller->sdl, SDL_SENSOR_GYRO, g, 3);
+      const bool got_a = SDL_GetGamepadSensorData(controller->sdl, SDL_SENSOR_ACCEL, a, 3);
+      ++said;
+      REXLOG_WARN(
+          "pad sensor probe: player {} gyro {} ({:+.3f} {:+.3f} {:+.3f}) accelerometer {} "
+          "({:+.2f} {:+.2f} {:+.2f})",
+          user_index + 1, got_g ? "read" : "no data", g[0], g[1], g[2], got_a ? "read" : "no data",
+          a[0], a[1], a[2]);
+    }
+  }
   // A steering wheel's buttons (and its d-pad) are player 1's, beside whatever
   // gamepad that player also holds. Its axes are not: a title reads those
   // through GetWheelState. A test run's scripted buttons are player 1's too.
@@ -749,6 +770,26 @@ void SDLInputDriver::OnControllerDeviceAddedLocked(const SDL_Event& event) {
       static_cast<int>(SDL_GetJoystickType(SDL_GetGamepadJoystick(controller))),
       static_cast<int>(SDL_GetGamepadType(controller)), SDL_GetGamepadVendor(controller),
       SDL_GetGamepadProduct(controller));
+  // Developer switch REX_PAD_SENSOR_PROBE=1: say whether this pad has motion
+  // sensors as SDL sees it (a pad behind Steam Input may not), and switch them
+  // on so that GetState can log a few readings. For deciding whether tilt
+  // steering is possible on a given set-up; nothing reads the sensors otherwise.
+  if (const char* probe = std::getenv("REX_PAD_SENSOR_PROBE");
+      probe != nullptr && probe[0] == '1') {
+    const bool gyro = SDL_GamepadHasSensor(controller, SDL_SENSOR_GYRO);
+    const bool accel = SDL_GamepadHasSensor(controller, SDL_SENSOR_ACCEL);
+    const bool gyro_on = gyro && SDL_SetGamepadSensorEnabled(controller, SDL_SENSOR_GYRO, true);
+    const bool accel_on = accel && SDL_SetGamepadSensorEnabled(controller, SDL_SENSOR_ACCEL, true);
+    REXLOG_WARN(
+        "pad sensor probe: \"{}\" type {} {:04X}:{:04X} steam handle {:X} -- gyro {}{}, "
+        "accelerometer {}{}",
+        SDL_GetGamepadName(controller) ? SDL_GetGamepadName(controller) : "?",
+        static_cast<int>(SDL_GetGamepadType(controller)), SDL_GetGamepadVendor(controller),
+        SDL_GetGamepadProduct(controller),
+        static_cast<uint64_t>(SDL_GetGamepadSteamHandle(controller)), gyro ? "yes" : "no",
+        gyro ? (gyro_on ? " (switched on)" : " (would not switch on)") : "", accel ? "yes" : "no",
+        accel ? (accel_on ? " (switched on)" : " (would not switch on)") : "");
+  }
   int user_id = -1;
   // Check if the controller has a player index LED.
   user_id = SDL_GetGamepadPlayerIndex(controller);
