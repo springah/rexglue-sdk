@@ -1281,8 +1281,27 @@ void SDLWheel::CaptureStep() {
   const CaptureDevice& device = capture_.devices[capture_.best_device];
   const int axis = capture_.best_axis;
   const int now_distance = std::abs(SDL_GetJoystickAxis(device.joystick, axis) - device.rest[axis]);
-  if (now_distance * 10 > capture_.best_peak * 3 && now - capture_.crossed_ms < 1500) {
-    return;  // still pressed: wait for it to be let go, or a moment more
+  const bool away = now_distance * 10 > capture_.best_peak * 3;
+  if (capture_.kind == WheelCaptureKind::kPedal) {
+    // A pedal has to be pressed AND let go. One that was already held down as
+    // the capture began looks, on release, exactly like a pedal being pressed
+    // and held the other way: where it "rested" was the pressed end, and the
+    // setting would come out upside down. So an axis that moves and does not
+    // come back is not taken; after three seconds the page says to let go
+    // first. (Steering is different: a wheel turned and held is the answer.)
+    if (away) {
+      if (now - capture_.crossed_ms < 3000) {
+        return;
+      }
+      REXLOG_WARN(
+          "wheel: setup: axis {} on \"{}\" moved and did not come back in 3 s (was the pedal held "
+          "down when Assign was pressed?); nothing assigned",
+          axis, device.name);
+      CaptureFinish(WheelCaptureStatus::kNotReleased);
+      return;
+    }
+  } else if (away && now - capture_.crossed_ms < 1500) {
+    return;  // still turned: wait for it to be let go, or a moment more
   }
   const int rest = device.rest[axis];
   const int direction = device.peak_value[axis] > rest ? 1 : -1;
