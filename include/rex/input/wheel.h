@@ -51,6 +51,8 @@ enum class WheelCaptureStatus : uint8_t {
   kDone,       // found one: the fields below say what
   kTimedOut,   // nothing moved in time
   kCancelled,  // the wheel went away
+  kOwnDpad,    // a button was asked for and the wheel's own d-pad was pressed: it is the d-pad
+               // already
 };
 
 struct WheelCaptureResult {

@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include <rex/input/wheel.h>
@@ -174,6 +175,9 @@ class SDLWheel {
   bool extras_dirty_ = true;
   std::vector<DeviceKey> missing_logged_;  // named but not connected: said once
   uint32_t centre_warned_ = 0;             // bit per wheel axis: the auto warning was given
+  // A pedal axis's first value that was not a plain 0, by joystick id and axis
+  // (ReadPedal): until there is one, the device has not reported that axis yet.
+  std::unordered_map<uint64_t, int16_t> axis_first_real_;
 
   // The capture a settings screen runs (CaptureStart).
   struct Capture {
@@ -187,6 +191,7 @@ class SDLWheel {
     uint64_t crossed_ms = 0;    // when it first passed the threshold
     WheelCaptureResult result;  // a finished capture, until it is reported
     bool result_pending = false;
+    uint8_t hat_at_start = 0;  // the wheel's own d-pad as the capture began (a button capture)
   };
   Capture capture_;
 
@@ -195,11 +200,12 @@ class SDLWheel {
 
   // ── Force feedback ──
   struct Effect {
-    FFEffect def;          // as the title defined it
-    int sdl_id = -1;       // on the device; -1 = not there (type it lacks, refused, dry run)
-    bool wanted = false;   // the title's last word: playing?
-    bool running = false;  // what the device was last told, as the title's word
-    bool playing = false;  // running and not left out by a setting: playing on the device
+    FFEffect def;                 // as the title defined it
+    int sdl_id = -1;              // on the device; -1 = not there (type it lacks, refused, dry run)
+    bool wanted = false;          // the title's last word: playing?
+    bool running = false;         // what the device was last told, as the title's word
+    bool playing = false;         // running and not left out by a setting: playing on the device
+    bool update_refused = false;  // the last update in place was refused (said once)
   };
   // The settings besides the strength that go into the effects (or leave one
   // out); a change updates them in place.
@@ -214,6 +220,20 @@ class SDLWheel {
 
   void OpenHaptic();
   void CloseHaptic();
+  bool RecoverHaptic(const char* what, bool by_player = false);
+  void RecoverResult(bool helped);
+  uint64_t haptic_recovered_ms_ = 0;
+  int haptic_recover_fruitless_ = 0;  // reopenings in a row that did not help
+  int haptic_recover_total_ = 0;      // reopenings for the game's own effects, this device
+  bool haptic_opening_ = false;       // inside OpenHaptic's own loop: no reopening from there
+  bool haptic_lost_ = false;          // a reopening could not open it: tried again from FFTick
+  uint64_t haptic_retry_ms_ = 0;
+  int haptic_retries_ = 0;
+  // One reopening has been spent on a refused update and no update has
+  // succeeded since: a driver that refuses updates but accepts new effects
+  // must not have its device reopened at every change of the game's gain.
+  bool update_recover_spent_ = false;
+  bool button_layout_said_ = false;
   // The title's effect as an SDL effect at `scale` (0..1) of its strength.
   // False for a type that has no SDL counterpart. `what` gets a description.
   bool Translate(const FFEffect& def, float scale, SDL_HapticEffect* out, std::string* what) const;

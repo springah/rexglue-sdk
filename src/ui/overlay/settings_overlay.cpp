@@ -73,8 +73,8 @@ rex::ui::OverlayCvarLabeler g_labeler;
 std::function<void()> g_display_rows;
 std::function<void()> g_reset_handler;
 rex::ui::OverlayKeybindSharing g_keybind_sharing;
-std::string g_section_category;
-rex::ui::OverlaySectionDraw g_section_draw;
+// The app's own sections, in the order they were set (one per category).
+std::vector<std::pair<std::string, rex::ui::OverlaySectionDraw>> g_sections;
 
 // The key names of a bind's value ("Up, W" -> Up and W), without the spaces
 // around them.
@@ -689,13 +689,23 @@ void SetSettingsOverlayKeybindSharing(OverlayKeybindSharing may_share) {
 }
 
 void SetSettingsOverlaySection(std::string category, OverlaySectionDraw draw) {
-  if (category.empty() || !draw) {
-    g_section_category.clear();
-    g_section_draw = nullptr;
+  if (category.empty()) {
+    g_sections.clear();
     return;
   }
-  g_section_category = std::move(category);
-  g_section_draw = std::move(draw);
+  const auto found = std::find_if(g_sections.begin(), g_sections.end(),
+                                  [&](const auto& s) { return s.first == category; });
+  if (!draw) {
+    if (found != g_sections.end()) {
+      g_sections.erase(found);
+    }
+    return;
+  }
+  if (found != g_sections.end()) {
+    found->second = std::move(draw);
+  } else {
+    g_sections.emplace_back(std::move(category), std::move(draw));
+  }
 }
 
 void SettingsDialog::OnDraw(ImGuiIO& io) {
@@ -710,9 +720,8 @@ void SettingsDialog::OnDraw(ImGuiIO& io) {
     if (IsCvarVisible(entry, show_advanced))
       category_set.insert(entry.category);
   }
-  const bool has_section = g_section_draw != nullptr;
-  if (has_section)
-    category_set.insert(g_section_category);
+  for (const auto& section : g_sections)
+    category_set.insert(section.first);
 
   // Build the category tree: for "Input/Keybinds/Controller", also register the
   // parent nodes "Input" and "Input/Keybinds".
@@ -1005,9 +1014,13 @@ void SettingsDialog::OnDraw(ImGuiIO& io) {
     }
     ImGui::EndTable();
   }
-  if (has_section && !searching && category_matches(g_section_category)) {
-    ImGui::Spacing();
-    g_section_draw([this] { FocusLastItemIfPaneRequested(kPaneSettings); });
+  if (!searching) {
+    for (const auto& section : g_sections) {
+      if (!category_matches(section.first))
+        continue;
+      ImGui::Spacing();
+      section.second([this] { FocusLastItemIfPaneRequested(kPaneSettings); });
+    }
   }
   ImGui::EndChild();
 

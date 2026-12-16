@@ -141,6 +141,21 @@ constexpr std::array<uint16_t, 14> kSlotXButton = {
 constexpr std::string_view kDefaultRawButtons =
     "a:0 b:1 x:2 y:3 shift_up:4 shift_down:5 back:8 start:9";
 
+// The same for a wheel whose button order a report has given. Add one here
+// when its owner lists the numbers (the Steering wheel page shows them).
+struct ButtonLayout {
+  uint16_t vendor;
+  uint16_t product;
+  const char* make;
+  std::string_view buttons;
+};
+constexpr ButtonLayout kButtonLayouts[] = {
+    // A T300RS in its PS3 mode (044F:B66E), 2026-12-16: cross 5, circle 4,
+    // square 3, triangle 2, right paddle 1, left paddle 0, Start 7, Select 6.
+    {0x044F, 0xB66E, "a Thrustmaster T300RS",
+     "a:5 b:4 x:3 y:2 shift_up:1 shift_down:0 back:6 start:7"},
+};
+
 // wheel_accelerator_axis / wheel_brake_axis = auto on a device SDL has no
 // gamepad mapping for: which axis is which pedal, by the wheel's USB vendor.
 // Anything not listed gets Logitech's order (accelerator 1, brake 2). Add a
@@ -236,6 +251,11 @@ bool SplitDevice(std::string_view text, uint32_t* device, std::string_view* rest
   return *device != 0;
 }
 
+// A pedal on auto: a first value within this of an end of the axis is a pedal
+// resting at that end (ReadPedal).
+constexpr Sint16 kRestsAtBottom = -32768 + 4000;
+constexpr Sint16 kRestsAtTop = 32767 - 4000;
+
 // An axis moved at least this far from where it rested counts as pressed (a
 // quarter of its whole range, half of a centred pedal's travel).
 constexpr int kCaptureThreshold = 16000;
@@ -259,8 +279,13 @@ bool SDLWheel::has_device() const {
 bool SDLWheel::has_force_feedback() const {
   if (!present())
     return false;
+  // A wheel whose force feedback was lost to another program (RecoverHaptic)
+  // still says yes: the title's calls must go on being recorded (which effects
+  // it wants, its gain, a reset), or the device would come back with the
+  // effects of the moment it was lost, a push among them that the title has
+  // long since stopped. Nothing is sent while there is no device.
   if (joystick_)
-    return haptic_ != nullptr;
+    return haptic_ != nullptr || haptic_lost_;
   // The dry run says yes so a title issues its force-feedback calls.
   return REXCVAR_GET(wheel_force_feedback);
 }
@@ -381,6 +406,24 @@ void SDLWheel::Close() {
   extras_dirty_ = true;
   missing_logged_.clear();
   CloseHaptic();  // before the joystick it was opened from
+  // While the wheel is out the title's calls are not recorded, so what it
+  // "wants" is frozen at this moment. A spring it was running is right to
+  // start again when the wheel comes back; a sideways push (a collision, over
+  // in a fraction of a second) is not: it would pull the rim to one side until
+  // the next collision on that side stopped it.
+  for (Effect& effect : effects_) {
+    if (effect.def.type == kFFEffectConstant) {
+      effect.wanted = false;
+    }
+  }
+  axis_first_real_.clear();
+  update_recover_spent_ = false;
+  // The reopening's counters are this device's: the next wheel starts afresh.
+  haptic_recovered_ms_ = 0;
+  haptic_recover_fruitless_ = 0;
+  haptic_recover_total_ = 0;
+  haptic_lost_ = false;
+  haptic_retries_ = 0;
   if (gamepad_) {
     SDL_CloseGamepad(gamepad_);
     gamepad_ = nullptr;
@@ -470,7 +513,24 @@ void SDLWheel::RefreshConfig() {
   const std::string wanted = Lower(Trim(buttons));
   buttons_automatic_ = wanted.empty() || wanted == "auto";
   button_map_ = ButtonMap{};
-  std::string_view rest = buttons_automatic_ ? kDefaultRawButtons : std::string_view(wanted);
+  std::string_view rest = wanted;
+  if (buttons_automatic_) {
+    rest = kDefaultRawButtons;
+    // (A wheel SDL has a gamepad mapping for is read through that mapping, and
+    // this map is not used at all: nothing to pick or to say then.)
+    const uint16_t vendor = (joystick_ && !gamepad_) ? SDL_GetJoystickVendor(joystick_) : 0;
+    const uint16_t product = (joystick_ && !gamepad_) ? SDL_GetJoystickProduct(joystick_) : 0;
+    for (const ButtonLayout& layout : kButtonLayouts) {
+      if (vendor != 0 && layout.vendor == vendor && layout.product == product) {
+        rest = layout.buttons;
+        if (!button_layout_said_) {
+          button_layout_said_ = true;
+          REXLOG_WARN("wheel: buttons on auto: the order of {} ({:04X}:{:04X}): {}", layout.make,
+                      vendor, product, layout.buttons);
+        }
+      }
+    }
+  }
   while (!rest.empty()) {
     const size_t end = rest.find_first_of(" ,;\t");
     const std::string_view pair = rest.substr(0, end);
@@ -660,26 +720,50 @@ float SDLWheel::ReadPedal(const AxisSpec& spec, int default_index, SDL_GamepadAx
   if (!joystick || index < 0 || index >= axes) {
     return 0.0f;
   }
-  const float value = static_cast<float>(SDL_GetJoystickAxis(joystick, index));
+  const Sint16 raw = SDL_GetJoystickAxis(joystick, index);
+  const float value = static_cast<float>(raw);
   if (spec.half) {
     const float pressed = spec.direction < 0 ? -value / 32768.0f : value / 32767.0f;
     return std::clamp(pressed, 0.0f, 1.0f);
   }
-  int direction = spec.direction;
-  if (direction == 0) {
-    Sint16 first = 0;
-    if (!SDL_GetJoystickAxisInitialState(joystick, index, &first)) {
+  // A plain 0 that has never been anything else is an axis the device has not
+  // reported yet, not a pedal half way down: a T300RS's pedals read 0 for the
+  // first quarter second after the game starts and then 32512 (at rest), and a
+  // device that only reports changes reads 0 until its pedal is first touched.
+  // Read as "rests at the top" that 0 was half throttle and half brake. Until
+  // the axis has shown a real value the pedal is released; that first real
+  // value is also what `auto` takes the resting end from (SDL's own "initial
+  // state" is the 0).
+  const uint64_t key = (static_cast<uint64_t>(SDL_GetJoystickID(joystick)) << 8) |
+                       static_cast<uint64_t>(index & 0xFF);
+  auto real = axis_first_real_.find(key);
+  if (real == axis_first_real_.end()) {
+    if (raw == 0) {
       return 0.0f;
     }
-    direction = first < -16384 ? 1 : -1;
-    if (first >= -16384 && first <= 16384 && index < 32 && !(centre_warned_ & (1u << index))) {
+    real = axis_first_real_.emplace(key, raw).first;
+  }
+  int direction = spec.direction;
+  if (direction == 0) {
+    // "Rests at the bottom" only for a first value AT the bottom end. On a
+    // device that reports nothing until a pedal moves, the first value is the
+    // pedal on its way down, and a hard first press can be well past half way
+    // by its first report: taken as the rest (as anything below the middle
+    // used to be) it would turn a pedal that rests at the top upside down for
+    // the rest of the run. Anything not at an end is read as resting at the
+    // top, the common kind, and said once.
+    const Sint16 first = real->second;
+    direction = first <= kRestsAtBottom ? 1 : -1;
+    if (first > kRestsAtBottom && first < kRestsAtTop && index < 32 &&
+        !(centre_warned_ & (1u << index))) {
       centre_warned_ |= 1u << index;
       REXLOG_WARN(
-          "wheel: {} is on auto and axis {} first reported {}, near the middle of its range. It "
-          "is read as a pedal that rests at the top, so it may read half pressed. Assign the "
-          "pedal by pressing it in the settings (F4), or set {} to {}- (rests at the top), {}+ "
-          "(rests at the bottom) or {}+half (rests at the centre)",
-          setting, index, first, setting, index, index, index);
+          "wheel: {} {} and axis {} first reported {}, at neither end of its range. It is read "
+          "as a pedal that rests at the top; if it rests elsewhere it reads wrong. Assign the "
+          "pedal by "
+          "pressing it in the settings (F4), or give the setting a direction: - (rests at the "
+          "top), + (rests at the bottom) or +half (rests at the centre)",
+          setting, spec.automatic ? "is on auto" : "names no direction", index, first);
     }
   }
   const float pressed =
@@ -863,11 +947,21 @@ WheelAxisInfo SDLWheel::DescribeAxis(const AxisSpec& spec, int default_index, bo
   if (info.direction == 0) {
     if (!pedal) {
       info.direction = 1;
-    } else if (info.index >= 0 && info.index < num_axes_) {
-      Sint16 first = 0;
-      if (SDL_GetJoystickAxisInitialState(joystick_, info.index, &first)) {
-        info.direction = first < -16384 ? 1 : -1;
-        info.centre_guess = first >= -16384 && first <= 16384;
+    } else {
+      // As ReadPedal reads it: on the device the setting names, from the
+      // axis's first real value; until there is one, "rests at the top" and no
+      // guess to warn about.
+      int axes = 0;
+      SDL_Joystick* joystick = Device(spec.automatic ? 0 : spec.device, &axes, nullptr);
+      if (joystick && info.index >= 0 && info.index < axes) {
+        info.direction = -1;
+        const uint64_t key = (static_cast<uint64_t>(SDL_GetJoystickID(joystick)) << 8) |
+                             static_cast<uint64_t>(info.index & 0xFF);
+        if (const auto real = axis_first_real_.find(key); real != axis_first_real_.end()) {
+          const Sint16 first = real->second;
+          info.direction = first <= kRestsAtBottom ? 1 : -1;
+          info.centre_guess = first > kRestsAtBottom && first < kRestsAtTop;
+        }
       }
     }
   }
@@ -1020,6 +1114,8 @@ bool SDLWheel::CaptureStart(WheelCaptureKind kind) {
   capture_ = Capture{};
   capture_.active = true;
   capture_.kind = kind;
+  capture_.hat_at_start = (num_hats_ > 0 && joystick_) ? SDL_GetJoystickHat(joystick_, 0)
+                                                       : static_cast<uint8_t>(SDL_HAT_CENTERED);
   capture_.start_ms = SDL_GetTicks();
   const auto add = [this](SDL_Joystick* joystick, SDL_JoystickID id, bool opened) {
     CaptureDevice device;
@@ -1117,6 +1213,24 @@ void SDLWheel::CaptureStep() {
   };
 
   if (capture_.kind == WheelCaptureKind::kButton) {
+    // The wheel's own d-pad is a hat, not buttons, and it is the d-pad already
+    // (PollInputs): pressing it for a d-pad row has nothing to assign. Say so
+    // instead of waiting out the eight seconds.
+    // Only a d-pad that MOVED counts: a hat that does not rest in the middle
+    // (or is held as the capture begins) must not end every button capture.
+    const uint8_t hat = (num_hats_ > 0 && joystick_) ? SDL_GetJoystickHat(joystick_, 0)
+                                                     : static_cast<uint8_t>(SDL_HAT_CENTERED);
+    if (settling) {
+      capture_.hat_at_start = hat;
+    } else if (hat == SDL_HAT_CENTERED) {
+      capture_.hat_at_start = hat;  // let go: the next press counts
+    } else if (hat != capture_.hat_at_start) {
+      REXLOG_WARN(
+          "wheel: setup: the wheel's own d-pad was pressed; it is the d-pad already, "
+          "nothing to assign");
+      CaptureFinish(WheelCaptureStatus::kOwnDpad);
+      return;
+    }
     for (CaptureDevice& device : capture_.devices) {
       for (size_t button = 0; button < device.held_at_start.size(); ++button) {
         const bool down = SDL_GetJoystickButton(device.joystick, static_cast<int>(button));
@@ -1426,16 +1540,94 @@ void SDLWheel::OpenHaptic() {
   }
   REXLOG_WARN("wheel: force feedback on \"{}\": {} (room for {} effects)", name_,
               FeatureList(features), SDL_GetMaxHapticEffects(haptic));
+  haptic_lost_ = false;
+  haptic_retries_ = 0;
   // A wheel plugged back in while the game runs: give it what the game last
-  // asked for.
+  // asked for. No reopening (RecoverHaptic) from inside this loop: a nested
+  // open would make every effect, and this loop would then make the rest of
+  // them a second time, leaving the first copies playing with nothing that
+  // knows their ids.
+  haptic_opening_ = true;
   for (Effect& effect : effects_) {
     CreateOnDevice(effect);
     if (effect.wanted) {
       StartStop(effect, true);
     }
   }
+  haptic_opening_ = false;
   applied_settings_ = CurrentFFSettings();
   ApplyGain();
+}
+
+// Another program can take the wheel away while this one runs: a wheel's own
+// control panel does, to play its test forces. The device then refuses every
+// new effect ("Unable to create effect": a T300RS owner met it after looking at
+// his driver's settings mid-game) until its force feedback is opened again,
+// which takes the wheel back. So a refusal gets one such reopening, not more
+// often than every three seconds; the reopening makes the game's effects
+// again and starts the ones it wants.
+bool SDLWheel::RecoverHaptic(const char* what, bool by_player) {
+  if (!joystick_ || !haptic_ || haptic_opening_ || !REXCVAR_GET(wheel_force_feedback)) {
+    return false;
+  }
+  // A wheel that simply cannot play one of the effects would otherwise have its
+  // force feedback closed and opened every three seconds for as long as the
+  // game ran. Two reopenings in a row that did not help are the last for the
+  // game's own effects, until one helps (RecoverResult). A test button is a
+  // player's press, not a loop: it always gets one (three seconds apart).
+  // And eight in all for one device, in case a driver's refusal is cured by
+  // each reopening and comes straight back.
+  if (!by_player && haptic_recover_total_ == 8) {
+    haptic_recover_total_ = 9;  // said once
+    REXLOG_WARN(
+        "wheel: the force feedback was opened again eight times for the game's effects; not done "
+        "again by itself (a force feedback test button that works starts the count afresh)");
+  }
+  if (!by_player && (haptic_recover_fruitless_ >= 2 || haptic_recover_total_ >= 8)) {
+    return false;
+  }
+  const uint64_t now = SDL_GetTicks();
+  if (haptic_recovered_ms_ != 0 && now - haptic_recovered_ms_ < 3000) {
+    return false;
+  }
+  haptic_recovered_ms_ = now;  // first: the reopening starts effects, which can come back here
+  if (haptic_recover_fruitless_ < 2) {
+    ++haptic_recover_fruitless_;  // until told otherwise
+  }
+  if (!by_player) {
+    ++haptic_recover_total_;
+  }
+  REXLOG_WARN(
+      "wheel: {} was refused ({}); opening the wheel's force feedback again, in case another "
+      "program took the wheel in the meantime",
+      what, SDL_GetError());
+  CloseHaptic();
+  OpenHaptic();
+  if (!haptic_) {
+    // It would not open (the other program may still hold the wheel). Without
+    // this the wheel would have no forces until it was plugged in again:
+    // FFTick tries every ten seconds for two minutes, a test button at once.
+    haptic_lost_ = true;
+    haptic_retry_ms_ = now;
+    haptic_retries_ = 0;
+    REXLOG_WARN(
+        "wheel: the force feedback could not be opened again; no forces until it can be. "
+        "Trying every ten seconds for two minutes; a force feedback test button tries too");
+  }
+  return haptic_ != nullptr;
+}
+
+// What became of the thing a reopening was for.
+void SDLWheel::RecoverResult(bool helped) {
+  if (helped) {
+    haptic_recover_fruitless_ = 0;
+  } else if (haptic_recover_fruitless_ == 2) {
+    haptic_recover_fruitless_ = 3;  // said once
+    REXLOG_WARN(
+        "wheel: opening the force feedback again did not help twice; not done again for the "
+        "game's effects. If another program has the wheel (its own control panel?), close it, "
+        "then press a force feedback test button or start the game again");
+  }
 }
 
 void SDLWheel::CloseHaptic() {
@@ -1484,21 +1676,22 @@ bool SDLWheel::Translate(const FFEffect& def, float scale, SDL_HapticEffect* out
   SDL_zero(effect);
 
   if (def.type == kFFEffectConstant) {
-    // A sideways push. The title's effect without the "reversed" flag is taken
-    // as a push to the left, the flagged one as a push to the right (the game
-    // has one of each). PushLevel makes that SDL's level.
-    float leftward = std::clamp(static_cast<float>(def.magnitude) / 127.0f, -1.0f, 1.0f) * scale;
+    // A sideways push. The title's effect without the "reversed" flag is a
+    // push to the RIGHT, the flagged one a push to the left (the game has one
+    // of each). Which is which was settled by a real wheel in two steps: see
+    // PushLevel, which makes this SDL's level.
+    float rightward = std::clamp(static_cast<float>(def.magnitude) / 127.0f, -1.0f, 1.0f) * scale;
     if (def.flags & kFFEffectFlagReversed)
-      leftward = -leftward;
+      rightward = -rightward;
     effect.type = SDL_HAPTIC_CONSTANT;
     effect.constant.direction.type = SDL_HAPTIC_STEERING_AXIS;
     effect.constant.length = SDL_HAPTIC_INFINITY;
-    effect.constant.level = PushLevel(-leftward);
+    effect.constant.level = PushLevel(rightward);
     if (what) {
       *what = fmt::format(
           "SDL constant force on the steering axis, level {:+} (meant to turn the rim to the "
           "{}{}) (scaled to {:.0f} %)",
-          effect.constant.level, leftward >= 0 ? "left" : "right",
+          effect.constant.level, rightward >= 0 ? "right" : "left",
           REXCVAR_GET(wheel_force_feedback_flip_push)
               ? "; the sign turned around by wheel_force_feedback_flip_push"
               : "",
@@ -1572,16 +1765,23 @@ bool SDLWheel::Translate(const FFEffect& def, float scale, SDL_HapticEffect* out
 }
 
 // On SDL's steering axis a positive constant-force level turns the rim to the
-// right. Not from any documentation: until 2026-12-14 the rule here was the
-// other way round, and on the first real wheel that reported (a Thrustmaster
-// T300RS on Windows) a wall then pushed the car toward it; turned around, the
-// push was right. wheel_force_feedback_flip_push turns it around again for a
-// wheel that disagrees.
+// LEFT, so a push to the right is a negative level. From a real wheel, not
+// from documentation, in two steps (a Thrustmaster T300RS on Windows):
+//   * 2026-12-14: in a race a wall pushed the car toward it; with the levels
+//     the game's two effects are sent at turned around, the push was right.
+//     That settled the LEVELS of the game's effects, and they have not changed
+//     since.
+//   * 2026-12-16: the test buttons, which push a known way, turned the rim the
+//     wrong way: "Push left" (then a negative level) turned it right. So it is
+//     the meaning of the sign that was wrong, and with it the names of the
+//     game's two effects: the unflagged one is the push to the right.
+// (It fits DirectInput, where a force's direction is where it comes from.)
+// wheel_force_feedback_flip_push turns it around for a wheel that disagrees.
 Sint16 SDLWheel::PushLevel(float rightward) const {
   if (REXCVAR_GET(wheel_force_feedback_flip_push)) {
     rightward = -rightward;
   }
-  return Level16(rightward);
+  return Level16(-rightward);
 }
 
 bool SDLWheel::DeviceHasType(const SDL_HapticEffect& effect) const {
@@ -1590,6 +1790,7 @@ bool SDLWheel::DeviceHasType(const SDL_HapticEffect& effect) const {
 
 void SDLWheel::CreateOnDevice(Effect& effect) {
   effect.sdl_id = -1;
+  effect.update_refused = false;  // a new effect on the device: its first refusal is said
   effect.running = false;
   effect.playing = false;
   const FFEffect& def = effect.def;
@@ -1611,7 +1812,8 @@ void SDLWheel::CreateOnDevice(Effect& effect) {
     what = fmt::format("type {} has no SDL counterpart", def.type);
     outcome = "not played";
   } else if (!haptic_) {
-    outcome = "no device (dry run)";
+    outcome = joystick_ ? "kept for when the wheel's force feedback is open again"
+                        : "no device (dry run)";
   } else if (!DeviceHasType(sdl_effect)) {
     outcome = "this wheel has no such effect: not played";
   } else {
@@ -1655,21 +1857,44 @@ void SDLWheel::UpdateDeviceEffects(const char* why, bool always) {
     if (!Translate(effect.def, scale, &sdl_effect, &what)) {
       continue;
     }
-    std::string outcome = "no device (dry run)";
+    std::string outcome = joystick_ ? "kept for when the wheel's force feedback is open again"
+                                    : "no device (dry run)";
+    bool say = always;
     if (haptic_) {
       if (effect.sdl_id < 0) {
         continue;  // not on this wheel
       }
       outcome = "updated";
       if (!SDL_UpdateHapticEffect(haptic_, effect.sdl_id, &sdl_effect)) {
-        outcome = fmt::format("could not be updated ({})", SDL_GetError());
-        always = true;
+        const std::string error = SDL_GetError();
+        // Refused like a new effect is when another program has the wheel:
+        // opening the force feedback again makes every effect afresh at the
+        // strength and settings of now, which is the whole of this update.
+        // Once: whether it helped can only be told by the NEXT update going
+        // through, and the game's gain changes every second.
+        if (!update_recover_spent_) {
+          update_recover_spent_ = true;
+          if (RecoverHaptic("updating one of the game's effects")) {
+            RecoverResult(effect.sdl_id >= 0);
+            return;
+          }
+          if (!haptic_) {
+            return;  // the reopening failed: nothing left to update (FFTick tries again)
+          }
+        }
+        outcome = fmt::format("could not be updated ({})", error);
+        // Said the first time only: the game changes its gain every second.
+        say = !effect.update_refused;
+        effect.update_refused = true;
+      } else {
+        effect.update_refused = false;
+        update_recover_spent_ = false;
       }
     }
     if (const char* muted = MutedBy(effect.def)) {
       outcome += fmt::format("; not played while {}", muted);
     }
-    if (FFSay(always)) {
+    if (FFSay(say)) {
       REXLOG_WARN("wheel: force feedback effect {} ({}, {}): -> {}: {}", effect.def.id,
                   EffectTypeName(effect.def.type), why, what, outcome);
     }
@@ -1707,6 +1932,16 @@ void SDLWheel::StartStop(Effect& effect, bool run) {
   }
   const bool ok = play ? SDL_RunHapticEffect(haptic_, effect.sdl_id, 1)
                        : SDL_StopHapticEffect(haptic_, effect.sdl_id);
+  if (!ok && play) {
+    const std::string error = SDL_GetError();
+    if (RecoverHaptic("starting one of the game's effects")) {
+      // Opened again: every effect the game wants was made and started there,
+      // this one included (OpenHaptic), which says whether it helped.
+      RecoverResult(effect.playing);
+      return;
+    }
+    SDL_SetError("%s", error.c_str());
+  }
   effect.playing = play && ok;
   if (!ok && FFSay(true)) {
     REXLOG_WARN("wheel: force feedback effect {} could not be {}: {}", effect.def.id,
@@ -1716,6 +1951,22 @@ void SDLWheel::StartStop(Effect& effect, bool run) {
 
 void SDLWheel::FFTick() {
   TestTick();
+  if (haptic_lost_ && joystick_ && !haptic_ && haptic_retries_ < 12 &&
+      REXCVAR_GET(wheel_force_feedback)) {
+    const uint64_t now = SDL_GetTicks();
+    if (now - haptic_retry_ms_ >= 10000) {
+      haptic_retry_ms_ = now;
+      ++haptic_retries_;
+      OpenHaptic();  // clears haptic_lost_ when it opens
+      if (haptic_) {
+        REXLOG_WARN("wheel: the force feedback is open again");
+      } else if (haptic_retries_ == 12) {
+        REXLOG_WARN(
+            "wheel: the force feedback did not open in two minutes; not tried again by itself. "
+            "A force feedback test button tries, and so does plugging the wheel in again");
+      }
+    }
+  }
   if (!has_force_feedback()) {
     return;
   }
@@ -1741,8 +1992,14 @@ void SDLWheel::FFTick() {
         if (!effect.running) {
           continue;
         }
-        StartStop(effect, true);
+        // Only an effect whose "left out" changed: starting one that plays
+        // already starts it over on the wheel. (One the wheel does not have
+        // is not played either way.)
         const char* muted = MutedBy(effect.def);
+        if ((haptic_ && effect.sdl_id < 0) || (muted == nullptr) == effect.playing) {
+          continue;
+        }
+        StartStop(effect, true);
         if (FFSay(true)) {
           REXLOG_WARN("wheel: force feedback: {} (effect {}), which the game runs now: {}{}",
                       EffectTypeName(effect.def.type), effect.def.id,
@@ -1942,6 +2199,19 @@ bool SDLWheel::FFTest(WheelFFTestKind kind) {
     REXLOG_WARN("wheel: force feedback test {}: not sent, wheel_force_feedback is off", name);
     return false;
   }
+  if (joystick_ && !haptic_ && haptic_lost_) {
+    OpenHaptic();  // lost to another program earlier: a press tries to take it back
+    if (!haptic_) {
+      test_last_ = fmt::format(
+          "{}: not sent. The wheel's force feedback was lost and will not open again yet. If "
+          "the wheel's own control panel or another game is open, close it and press this again.",
+          name);
+      REXLOG_WARN(
+          "wheel: force feedback test {}: not sent, the wheel's force feedback is still lost",
+          name);
+      return false;
+    }
+  }
   if (joystick_ && !haptic_) {
     test_last_ = fmt::format("{}: not sent, this wheel has no force feedback here.", name);
     REXLOG_WARN("wheel: force feedback test {}: not sent, the wheel has no force feedback open",
@@ -2003,6 +2273,7 @@ bool SDLWheel::FFTest(WheelFFTestKind kind) {
   bool sent = false;
   std::string outcome;
   std::string page;
+  const bool dry_run = joystick_ == nullptr;  // decided now: a reopening below may fail
   if (!haptic_) {
     outcome = "no device (dry run): not sent";
     page = fmt::format("{}: dry run, written to the log only.", name);
@@ -2016,10 +2287,38 @@ bool SDLWheel::FFTest(WheelFFTestKind kind) {
     const std::string gain_note = (haptic_features_ & SDL_HAPTIC_GAIN)
                                       ? "the wheel's own gain held at 100 %"
                                       : "the wheel has no gain control";
-    const SDL_HapticEffectID id = SDL_CreateHapticEffect(haptic_, &effect);
-    if (id < 0) {
-      outcome = fmt::format("the wheel refused it ({}): not played; {}", SDL_GetError(), gain_note);
-      page = fmt::format("{}: the wheel refused it ({}).", name, SDL_GetError());
+    SDL_HapticEffectID id = SDL_CreateHapticEffect(haptic_, &effect);
+    // The refusal's own words, kept: a reopening below leaves SDL's error as its own.
+    std::string refusal = id < 0 ? SDL_GetError() : "";
+    bool reopened = false;
+    if (id < 0 && RecoverHaptic("a test effect", true)) {
+      reopened = true;
+      id = SDL_CreateHapticEffect(haptic_, &effect);
+      if (id < 0) {
+        refusal = SDL_GetError();
+      } else {
+        haptic_recover_total_ = 0;  // a player's press got it back: the game's count starts afresh
+      }
+      RecoverResult(id >= 0);
+    }
+    if (!haptic_) {
+      outcome = fmt::format(
+          "the wheel refused it ({}) and its force feedback could not be opened again: not "
+          "played; another program may be holding the wheel (its own control panel?)",
+          refusal);
+      page = fmt::format(
+          "{}: the wheel refused it ({}), and its force feedback would not open again. If the "
+          "wheel's own control panel or another game is open, close it and press this again.",
+          name, refusal);
+    } else if (id < 0) {
+      outcome = fmt::format(
+          "the wheel refused it ({}): not played{}; another program may be holding the wheel "
+          "(its own control panel?); {}",
+          refusal, reopened ? ", also after its force feedback was opened again" : "", gain_note);
+      page = fmt::format(
+          "{}: the wheel refused it ({}). If the wheel's own control panel or another game is "
+          "open, close it and try again.",
+          name, refusal);
     } else if (!SDL_RunHapticEffect(haptic_, id, 1)) {
       outcome = fmt::format("loaded, but the wheel refused to start it ({}): not played; {}",
                             SDL_GetError(), gain_note);
@@ -2038,12 +2337,12 @@ bool SDLWheel::FFTest(WheelFFTestKind kind) {
       name, what, strength, strength > 100 ? " (sent at the wheel's full force)" : "", outcome,
       playing.empty() ? "none" : playing);
   test_last_ = page;
-  if (sent || !haptic_) {
+  if (sent || dry_run) {
     test_.active = true;
     test_.kind = kind;
     test_.end_ms = SDL_GetTicks() + length_ms + 100;
   }
-  return sent || !haptic_;
+  return sent || dry_run;
 }
 
 void SDLWheel::EndTest(const char* why) {

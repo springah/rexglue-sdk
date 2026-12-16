@@ -66,11 +66,14 @@ rex::input::InputSystem* FFWheel() {
   return input;
 }
 
+// With an XOVERLAPPED the call is "pending" and the overlapped carries the
+// result; without one it is synchronous and the result is the return value.
 u32 FFCompleteAsync(u32 overlapped_ptr) {
   if (overlapped_ptr) {
     REX_KERNEL_STATE()->CompleteOverlappedImmediate(overlapped_ptr, X_ERROR_SUCCESS);
+    return X_STATUS_PENDING;
   }
-  return X_STATUS_PENDING;
+  return X_STATUS_SUCCESS;
 }
 
 void FFSayOnce(std::atomic<bool>& said, const char* name) {

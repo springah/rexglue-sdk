@@ -54,14 +54,15 @@ void SetSettingsOverlayCvarLabels(OverlayCvarLabeler labeler);
 // label, TableNextColumn + the widget.
 void SetSettingsOverlayDisplayRows(std::function<void()> draw);
 
-// A section of the app's own, listed in the category tree under `category`
+// A section of the app's own (there can be several, one per category, drawn
+// in the order they were set), listed in the category tree under `category`
 // ("Input/Steering wheel"; it need not have any cvars) and drawn below that
 // category's cvar rows whenever it is shown (the category itself, a parent of
 // it, or the root), not while searching. `draw` lays out its own widgets (its
 // own tables); after each widget that can be the first the gamepad's cursor
-// lands on in the settings pane it calls `item_drawn`. An empty category or a
-// null `draw` removes it. (B on the gamepad reaches the dialog's OnGamepadBack
-// as before: a subclass backs out of a step of the section's there.)
+// lands on in the settings pane it calls `item_drawn`. A null `draw` removes
+// that category's section; an empty category removes them all. (B on the gamepad reaches the
+// dialog's OnGamepadBack as before: a subclass backs out of a step of the section's there.)
 using OverlaySectionDraw = std::function<void(const std::function<void()>& item_drawn)>;
 void SetSettingsOverlaySection(std::string category, OverlaySectionDraw draw);
 
