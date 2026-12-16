@@ -56,6 +56,18 @@ REXCVAR_DEFINE_BOOL(wheel_force_feedback, true, "Input",
 REXCVAR_DEFINE_INT32(wheel_force_feedback_strength, 100, "Input",
                      "Wheel: force feedback strength in percent of what the game asks for")
     .range(0, 400);
+REXCVAR_DEFINE_INT32(wheel_force_feedback_centring, 100, "Input",
+                     "Wheel: strength of the game's centring spring in percent, on top of the "
+                     "overall strength (0 = no centring spring; collisions are not touched)")
+    .range(0, 200);
+REXCVAR_DEFINE_INT32(wheel_force_feedback_dead_zone, 0, "Input",
+                     "Wheel: centre dead zone of the centring spring, in percent of the wheel's "
+                     "travel either side of the centre, where the spring does not pull")
+    .range(0, 25);
+REXCVAR_DEFINE_BOOL(wheel_force_feedback_light_steering, true, "Input",
+                    "Wheel: the lighter steering the game asks for while driving (an effect "
+                    "that helps the rim along). Off = the wheel keeps its own weight, which may "
+                    "calm a strong wheel that swings from side to side");
 REXCVAR_DEFINE_BOOL(wheel_force_feedback_flip_push, false, "Input",
                     "Wheel: turn the sideways push of a collision around (for a wheel that pushes "
                     "toward the wall instead of away from it)");
@@ -1203,8 +1215,12 @@ bool SDLWheel::CapturePoll(WheelCaptureResult* out) {
 // A title defines a handful of effects once (FFSetEffects), then starts and
 // stops them (FFOperate) and sets one overall gain (FFSetGain). Each effect
 // becomes one SDL haptic effect on the steering axis, of unlimited length, made
-// once and then run or stopped. A device without a gain control gets the gain
-// scaled into the effects instead.
+// once and then run or stopped. The title's gain times the player's strength
+// setting is scaled into every effect's level, coefficients and saturation
+// here, and a device with a gain control is held at 100 %: a driver that does
+// not apply its gain to a condition effect (a spring) would otherwise leave
+// the strength setting doing nothing to it. A setting changed while the game
+// runs updates the effects in place.
 
 namespace {
 
@@ -1266,6 +1282,45 @@ Sint16 Level16(float unit) {
 // 0..1 as SDL's unsigned 16-bit saturation.
 Uint16 Saturation16(float unit) {
   return static_cast<Uint16>(std::lround(std::clamp(unit, 0.0f, 1.0f) * 65535.0f));
+}
+
+// wheel_force_feedback_dead_zone as SDL's condition dead band. SDL's 0xFFFF is
+// the whole axis range, centre to each end being half of it (SDL's DirectInput
+// and Logitech drivers take deadband / 2 either side of the centre), so N % of
+// the travel either side of the centre is N % of 0xFFFF.
+Uint16 DeadBand16() {
+  const int percent = std::clamp(REXCVAR_GET(wheel_force_feedback_dead_zone), 0, 100);
+  return static_cast<Uint16>(std::lround(static_cast<float>(percent) / 100.0f * 65535.0f));
+}
+
+// wheel_force_feedback_centring as a factor, 0..2.
+float CentringFactor() {
+  return static_cast<float>(std::clamp(REXCVAR_GET(wheel_force_feedback_centring), 0, 200)) /
+         100.0f;
+}
+
+// A centring spring: one that pulls the rim back to the middle (coefficients
+// not below 0). A title may also have an uncentring one (negative
+// coefficients), which the centring strength leaves alone.
+bool IsCentringSpring(const FFEffect& def) {
+  return def.type == kFFEffectSpring && def.positive_coefficient >= 0 &&
+         def.negative_coefficient >= 0 &&
+         (def.positive_coefficient > 0 || def.negative_coefficient > 0);
+}
+
+// Why a title's effect is not played although the title runs it: a setting
+// leaves it out. Null when it plays.
+const char* MutedBy(const FFEffect& def) {
+  if (IsCentringSpring(def) && REXCVAR_GET(wheel_force_feedback_centring) <= 0) {
+    return "wheel_force_feedback_centring is 0";
+  }
+  // The inertia the title runs while driving has negative coefficients: it
+  // pushes the rim along the way it already moves, which makes it feel light.
+  if (def.type == kFFEffectInertia && !REXCVAR_GET(wheel_force_feedback_light_steering) &&
+      (def.positive_coefficient < 0 || def.negative_coefficient < 0)) {
+    return "wheel_force_feedback_light_steering is off";
+  }
+  return nullptr;
 }
 
 // wheel_force_feedback_reverse is retired (see its definition): said once.
@@ -1379,7 +1434,7 @@ void SDLWheel::OpenHaptic() {
       StartStop(effect, true);
     }
   }
-  applied_flip_ = REXCVAR_GET(wheel_force_feedback_flip_push);
+  applied_settings_ = CurrentFFSettings();
   ApplyGain();
 }
 
@@ -1401,6 +1456,7 @@ void SDLWheel::CloseHaptic() {
   for (Effect& effect : effects_) {
     effect.sdl_id = -1;
     effect.running = false;
+    effect.playing = false;
   }
   haptic_features_ = 0;
   device_gain_percent_ = -1;
@@ -1417,7 +1473,7 @@ float SDLWheel::GainFraction() const {
 }
 
 float SDLWheel::EffectScale() const {
-  return (haptic_ && !(haptic_features_ & SDL_HAPTIC_GAIN)) ? GainFraction() : 1.0f;
+  return GainFraction();
 }
 
 bool SDLWheel::Translate(const FFEffect& def, float scale, SDL_HapticEffect* out,
@@ -1441,11 +1497,12 @@ bool SDLWheel::Translate(const FFEffect& def, float scale, SDL_HapticEffect* out
     if (what) {
       *what = fmt::format(
           "SDL constant force on the steering axis, level {:+} (meant to turn the rim to the "
-          "{}{})",
+          "{}{}) (scaled to {:.0f} %)",
           effect.constant.level, leftward >= 0 ? "left" : "right",
           REXCVAR_GET(wheel_force_feedback_flip_push)
               ? "; the sign turned around by wheel_force_feedback_flip_push"
-              : "");
+              : "",
+          scale * 100.0f);
     }
     *out = effect;
     return true;
@@ -1478,6 +1535,13 @@ bool SDLWheel::Translate(const FFEffect& def, float scale, SDL_HapticEffect* out
     default:
       return false;
   }
+  // A spring gets the centre dead zone; the centring spring also its own
+  // strength setting on top.
+  const bool spring = def.type == kFFEffectSpring;
+  const bool centring = IsCentringSpring(def);
+  if (centring) {
+    scale *= CentringFactor();
+  }
   effect.type = static_cast<SDL_HapticEffectType>(sdl_type);
   effect.condition.direction.type = SDL_HAPTIC_STEERING_AXIS;
   effect.condition.length = SDL_HAPTIC_INFINITY;
@@ -1489,10 +1553,19 @@ bool SDLWheel::Translate(const FFEffect& def, float scale, SDL_HapticEffect* out
       Saturation16(static_cast<float>(def.positive_saturation) / 255.0f * scale);
   effect.condition.left_sat[0] =
       Saturation16(static_cast<float>(def.negative_saturation) / 255.0f * scale);
+  effect.condition.deadband[0] = spring ? DeadBand16() : 0;
   if (what) {
-    *what = fmt::format("SDL {} on the steering axis, coefficients {:+}/{:+}, saturation {}/{}",
-                        sdl_name, effect.condition.right_coeff[0], effect.condition.left_coeff[0],
-                        effect.condition.right_sat[0], effect.condition.left_sat[0]);
+    *what = fmt::format(
+        "SDL {} on the steering axis, coefficients {:+}/{:+}, saturation {}/{}, dead band {}{} "
+        "(scaled to {:.0f} %{})",
+        sdl_name, effect.condition.right_coeff[0], effect.condition.left_coeff[0],
+        effect.condition.right_sat[0], effect.condition.left_sat[0], effect.condition.deadband[0],
+        spring ? fmt::format(" ({} % either side of centre)",
+                             REXCVAR_GET(wheel_force_feedback_dead_zone))
+               : std::string(),
+        scale * 100.0f,
+        centring ? fmt::format(", centring {} %", REXCVAR_GET(wheel_force_feedback_centring))
+                 : std::string());
   }
   *out = effect;
   return true;
@@ -1518,6 +1591,7 @@ bool SDLWheel::DeviceHasType(const SDL_HapticEffect& effect) const {
 void SDLWheel::CreateOnDevice(Effect& effect) {
   effect.sdl_id = -1;
   effect.running = false;
+  effect.playing = false;
   const FFEffect& def = effect.def;
   std::string title_side;
   if (def.type == kFFEffectConstant) {
@@ -1549,76 +1623,136 @@ void SDLWheel::CreateOnDevice(Effect& effect) {
       outcome = "loaded";
     }
   }
+  if (const char* muted = MutedBy(def)) {
+    outcome += fmt::format("; not played while {}", muted);
+  }
   if (FFSay(true)) {
     REXLOG_WARN("wheel: force feedback effect {}: {} -> {}: {}", def.id, title_side, what, outcome);
   }
 }
 
-// The effects again, at the gain and direction of now (a device without a gain
-// control, or the reverse setting changed).
-void SDLWheel::UpdateDeviceEffects() {
-  applied_flip_ = REXCVAR_GET(wheel_force_feedback_flip_push);
-  if (!haptic_) {
-    return;
-  }
+SDLWheel::FFSettings SDLWheel::CurrentFFSettings() const {
+  FFSettings settings;
+  settings.flip = REXCVAR_GET(wheel_force_feedback_flip_push);
+  settings.centring = REXCVAR_GET(wheel_force_feedback_centring);
+  settings.dead_zone = REXCVAR_GET(wheel_force_feedback_dead_zone);
+  settings.light_steering = REXCVAR_GET(wheel_force_feedback_light_steering);
+  return settings;
+}
+
+// The effects again, at the strength, centring, dead zone and direction of
+// now, updated in place on the device. Each is logged as it is sent (in the
+// dry run too, where nothing is sent), with `why`: in any log when `always`
+// (a player's setting), else only with wheel_log or in the dry run (the game's
+// gain, which changes every few seconds while driving). A refusal is always
+// logged.
+void SDLWheel::UpdateDeviceEffects(const char* why, bool always) {
+  applied_settings_ = CurrentFFSettings();
   const float scale = EffectScale();
   for (Effect& effect : effects_) {
     SDL_HapticEffect sdl_effect;
-    if (effect.sdl_id < 0 || !Translate(effect.def, scale, &sdl_effect, nullptr)) {
+    std::string what;
+    if (!Translate(effect.def, scale, &sdl_effect, &what)) {
       continue;
     }
-    if (!SDL_UpdateHapticEffect(haptic_, effect.sdl_id, &sdl_effect) && FFSay(true)) {
-      REXLOG_WARN("wheel: force feedback effect {} could not be updated: {}", effect.def.id,
-                  SDL_GetError());
-    }
-  }
-}
-
-void SDLWheel::ApplyGain() {
-  const float fraction = GainFraction();
-  applied_fraction_ = fraction;
-  if (!haptic_) {
-    return;
-  }
-  if (haptic_features_ & SDL_HAPTIC_GAIN) {
-    if (test_.holds_gain) {
-      return;  // set again when the test ends (EndTest)
-    }
-    const int percent = static_cast<int>(std::lround(fraction * 100.0f));
-    if (percent != device_gain_percent_) {
-      device_gain_percent_ = percent;
-      if (!SDL_SetHapticGain(haptic_, percent) && FFSay(true)) {
-        REXLOG_WARN("wheel: force feedback gain {} % was refused: {}", percent, SDL_GetError());
+    std::string outcome = "no device (dry run)";
+    if (haptic_) {
+      if (effect.sdl_id < 0) {
+        continue;  // not on this wheel
+      }
+      outcome = "updated";
+      if (!SDL_UpdateHapticEffect(haptic_, effect.sdl_id, &sdl_effect)) {
+        outcome = fmt::format("could not be updated ({})", SDL_GetError());
+        always = true;
       }
     }
-  } else {
-    UpdateDeviceEffects();
+    if (const char* muted = MutedBy(effect.def)) {
+      outcome += fmt::format("; not played while {}", muted);
+    }
+    if (FFSay(always)) {
+      REXLOG_WARN("wheel: force feedback effect {} ({}, {}): -> {}: {}", effect.def.id,
+                  EffectTypeName(effect.def.type), why, what, outcome);
+    }
   }
 }
 
+// The title's gain and the strength setting go into the effects (EffectScale);
+// a device with a gain control is set to 100 % once and left there.
+void SDLWheel::ApplyGain(bool by_player) {
+  const float fraction = GainFraction();
+  const bool changed = fraction != applied_fraction_;
+  applied_fraction_ = fraction;
+  if (haptic_ && (haptic_features_ & SDL_HAPTIC_GAIN) && device_gain_percent_ != 100) {
+    device_gain_percent_ = 100;
+    if (!SDL_SetHapticGain(haptic_, 100) && FFSay(true)) {
+      REXLOG_WARN("wheel: force feedback gain 100 % was refused: {}", SDL_GetError());
+    }
+  }
+  if (changed && !effects_.empty()) {
+    UpdateDeviceEffects(by_player ? "strength setting changed" : "the game's gain changed",
+                        by_player);
+  }
+}
+
+// `run` is the title's word. An effect a setting leaves out (MutedBy) is kept
+// stopped on the device while the title runs it.
 void SDLWheel::StartStop(Effect& effect, bool run) {
   effect.running = run;
   if (!haptic_ || effect.sdl_id < 0) {
     return;
   }
-  const bool ok = run ? SDL_RunHapticEffect(haptic_, effect.sdl_id, 1)
-                      : SDL_StopHapticEffect(haptic_, effect.sdl_id);
+  const bool play = run && MutedBy(effect.def) == nullptr;
+  if (run && !play && !effect.playing) {
+    return;  // left out, and not playing
+  }
+  const bool ok = play ? SDL_RunHapticEffect(haptic_, effect.sdl_id, 1)
+                       : SDL_StopHapticEffect(haptic_, effect.sdl_id);
+  effect.playing = play && ok;
   if (!ok && FFSay(true)) {
     REXLOG_WARN("wheel: force feedback effect {} could not be {}: {}", effect.def.id,
-                run ? "started" : "stopped", SDL_GetError());
+                play ? "started" : "stopped", SDL_GetError());
   }
 }
 
 void SDLWheel::FFTick() {
   TestTick();
-  if (!haptic_) {
+  if (!has_force_feedback()) {
     return;
   }
-  if (REXCVAR_GET(wheel_force_feedback_flip_push) != applied_flip_) {
-    UpdateDeviceEffects();
+  const FFSettings now = CurrentFFSettings();
+  if (now != applied_settings_) {
+    const FFSettings before = applied_settings_;
+    std::string what;
+    const auto add = [&what](std::string text) { what += (what.empty() ? "" : ", ") + text; };
+    if (now.flip != before.flip)
+      add(fmt::format("flip push {}", now.flip ? "on" : "off"));
+    if (now.centring != before.centring)
+      add(fmt::format("centring {} %", now.centring));
+    if (now.dead_zone != before.dead_zone)
+      add(fmt::format("dead zone {} %", now.dead_zone));
+    if (now.light_steering != before.light_steering)
+      add(fmt::format("light steering {}", now.light_steering ? "on" : "off"));
+    UpdateDeviceEffects(what.c_str(), true);
+    // An effect a setting now leaves out (or no longer does) is stopped or
+    // started again where the title runs it.
+    if (now.light_steering != before.light_steering ||
+        (now.centring <= 0) != (before.centring <= 0)) {
+      for (Effect& effect : effects_) {
+        if (!effect.running) {
+          continue;
+        }
+        StartStop(effect, true);
+        const char* muted = MutedBy(effect.def);
+        if (FFSay(true)) {
+          REXLOG_WARN("wheel: force feedback: {} (effect {}), which the game runs now: {}{}",
+                      EffectTypeName(effect.def.type), effect.def.id,
+                      muted ? "left out, " : "played", muted ? muted : "");
+        }
+      }
+    }
   }
   if (GainFraction() != applied_fraction_) {
-    ApplyGain();
+    ApplyGain(true);  // the game's own gain is applied as it is sent (FFSetGain)
   }
 }
 
@@ -1651,6 +1785,9 @@ bool SDLWheel::FFSetEffects(const FFEffect* effects, size_t count) {
     return false;
   }
   SayRetiredReverse(&retired_reverse_said_);  // the dry run has no OpenHaptic
+  if (effects_.empty()) {
+    applied_settings_ = CurrentFFSettings();  // what the effects are made with
+  }
   for (size_t i = 0; i < count; ++i) {
     const FFEffect& def = effects[i];
     auto found = std::find_if(effects_.begin(), effects_.end(),
@@ -1711,9 +1848,11 @@ bool SDLWheel::FFOperate(const FFOperation* operations, size_t count) {
     StartStop(effect, effect.wanted);
     if (!changes.empty())
       changes += ", ";
-    changes += fmt::format("{} {} (effect {}{})", effect.wanted ? "start" : "stop",
+    const char* muted = effect.wanted ? MutedBy(effect.def) : nullptr;
+    changes += fmt::format("{} {} (effect {}{}{})", effect.wanted ? "start" : "stop",
                            EffectTypeName(effect.def.type), effect.def.id,
-                           (haptic_ && effect.sdl_id < 0) ? ", not on this wheel" : "");
+                           (haptic_ && effect.sdl_id < 0) ? ", not on this wheel" : "",
+                           muted ? fmt::format(", left out: {}", muted) : std::string());
   }
   if (!changes.empty() && FFSay(false)) {
     REXLOG_WARN("wheel: force feedback: {}", changes);
@@ -1734,10 +1873,10 @@ bool SDLWheel::FFSetGain(uint32_t gain) {
   if (FFSay(false)) {
     const int percent = static_cast<int>(std::lround(GainFraction() * 100.0f));
     REXLOG_WARN(
-        "wheel: force feedback: gain {} of {} (strength setting {} %) -> {} {} %", gain, kFFGainMax,
-        REXCVAR_GET(wheel_force_feedback_strength),
-        (haptic_ && !(haptic_features_ & SDL_HAPTIC_GAIN)) ? "effects scaled to" : "device gain",
-        percent);
+        "wheel: force feedback: gain {} of {} (strength setting {} %) -> effects scaled to {} %{}",
+        gain, kFFGainMax, REXCVAR_GET(wheel_force_feedback_strength), percent,
+        (haptic_ && (haptic_features_ & SDL_HAPTIC_GAIN)) ? ", the wheel's own gain held at 100 %"
+                                                          : "");
   }
   return true;
 }
@@ -1745,10 +1884,11 @@ bool SDLWheel::FFSetGain(uint32_t gain) {
 // ── Force-feedback tests from a settings screen ──────────────────────────────
 // One known force at a time, made as an effect of its own beside the title's
 // (which are not touched), with a length of its own so the wheel stops it even
-// if nothing else runs, and removed when its time is up. On a wheel with a
-// gain control the device gain is 100 % while it plays (the title's gain is put
-// back after) and the player's strength setting is in the effect, so a test is
-// the wheel's full force at strength 100 whatever the title asked for.
+// if nothing else runs, and removed when its time is up. The wheel's own gain
+// is held at 100 % (as always, ApplyGain) and the player's strength setting is
+// in the effect, so a test is the wheel's full force at strength 100 whatever
+// the title asked for. The spring test also takes the centring strength and the
+// dead zone, as the title's spring does.
 
 bool SDLWheel::GetFFTestInfo(WheelFFTestInfo* out) {
   if (!out || !present()) {
@@ -1821,16 +1961,21 @@ bool SDLWheel::FFTest(WheelFFTestKind kind) {
   SDL_zero(effect);
   std::string what;
   if (spring) {
+    // As the game's spring: the centring strength on top, and the dead zone.
+    const float spring_unit = unit * CentringFactor();
     effect.type = SDL_HAPTIC_SPRING;
     effect.condition.direction.type = SDL_HAPTIC_STEERING_AXIS;
     effect.condition.length = length_ms;
-    effect.condition.right_coeff[0] = effect.condition.left_coeff[0] = Level16(unit);
-    effect.condition.right_sat[0] = effect.condition.left_sat[0] = Saturation16(unit);
+    effect.condition.right_coeff[0] = effect.condition.left_coeff[0] = Level16(spring_unit);
+    effect.condition.right_sat[0] = effect.condition.left_sat[0] = Saturation16(spring_unit);
+    effect.condition.deadband[0] = DeadBand16();
     what = fmt::format(
         "SDL spring on the steering axis, coefficients {:+}/{:+}, saturation {}/{}, centre 0, "
-        "{} ms",
+        "dead band {} ({} % either side of centre), centring {} %, {} ms",
         effect.condition.right_coeff[0], effect.condition.left_coeff[0],
-        effect.condition.right_sat[0], effect.condition.left_sat[0], length_ms);
+        effect.condition.right_sat[0], effect.condition.left_sat[0], effect.condition.deadband[0],
+        REXCVAR_GET(wheel_force_feedback_dead_zone), REXCVAR_GET(wheel_force_feedback_centring),
+        length_ms);
   } else {
     const bool right = kind == WheelFFTestKind::kPushRight;
     effect.type = SDL_HAPTIC_CONSTANT;
@@ -1867,18 +2012,10 @@ bool SDLWheel::FFTest(WheelFFTestKind kind) {
     page = fmt::format("{}: not sent, this wheel has no {} effect.", name,
                        spring ? "spring" : "constant force");
   } else {
-    const int game_gain = device_gain_percent_;
-    std::string gain_note = "the wheel has no gain control";
-    if (haptic_features_ & SDL_HAPTIC_GAIN) {
-      if (SDL_SetHapticGain(haptic_, 100)) {
-        test_.holds_gain = true;
-        device_gain_percent_ = 100;
-        gain_note = fmt::format("device gain 100 % while it plays (the game's: {} %)", game_gain);
-      } else {
-        gain_note = fmt::format("device gain 100 % was refused ({}), left at {} %", SDL_GetError(),
-                                game_gain);
-      }
-    }
+    ApplyGain();  // the wheel's own gain at 100 %, as for the game's effects
+    const std::string gain_note = (haptic_features_ & SDL_HAPTIC_GAIN)
+                                      ? "the wheel's own gain held at 100 %"
+                                      : "the wheel has no gain control";
     const SDL_HapticEffectID id = SDL_CreateHapticEffect(haptic_, &effect);
     if (id < 0) {
       outcome = fmt::format("the wheel refused it ({}): not played; {}", SDL_GetError(), gain_note);
@@ -1893,11 +2030,6 @@ bool SDLWheel::FFTest(WheelFFTestKind kind) {
       sent = true;
       outcome = "the wheel accepted it and was told to play it; " + gain_note;
       page = fmt::format("{}: sent, the wheel accepted it.", name);
-    }
-    if (!sent && test_.holds_gain) {
-      test_.holds_gain = false;
-      device_gain_percent_ = -1;
-      ApplyGain();
     }
   }
   REXLOG_WARN(
@@ -1925,13 +2057,8 @@ void SDLWheel::EndTest(const char* why) {
   }
   const bool had_device_effect = test_.sdl_id >= 0;
   test_.sdl_id = -1;
-  if (test_.holds_gain) {
-    test_.holds_gain = false;
-    device_gain_percent_ = -1;
-    ApplyGain();
-  }
   REXLOG_WARN("wheel: force feedback test {} ended ({}){}", TestName(test_.kind), why,
-              had_device_effect ? ": its effect was removed and the game's gain put back" : "");
+              had_device_effect ? ": its effect was removed" : "");
 }
 
 void SDLWheel::TestTick() {

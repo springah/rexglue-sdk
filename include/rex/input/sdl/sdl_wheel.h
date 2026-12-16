@@ -198,8 +198,19 @@ class SDLWheel {
     FFEffect def;          // as the title defined it
     int sdl_id = -1;       // on the device; -1 = not there (type it lacks, refused, dry run)
     bool wanted = false;   // the title's last word: playing?
-    bool running = false;  // what the device was last told
+    bool running = false;  // what the device was last told, as the title's word
+    bool playing = false;  // running and not left out by a setting: playing on the device
   };
+  // The settings besides the strength that go into the effects (or leave one
+  // out); a change updates them in place.
+  struct FFSettings {
+    bool flip = false;
+    int centring = 100;
+    int dead_zone = 0;
+    bool light_steering = true;
+    bool operator==(const FFSettings&) const = default;
+  };
+  FFSettings CurrentFFSettings() const;
 
   void OpenHaptic();
   void CloseHaptic();
@@ -216,11 +227,14 @@ class SDLWheel {
   bool DeviceHasType(const SDL_HapticEffect& effect) const;
   // The title's gain times the player's strength setting, 0..1.
   float GainFraction() const;
-  // Gain in the effects themselves (a device without a gain control): 0..1.
+  // The scale put into every effect (the device's own gain stays at 100 %): 0..1.
   float EffectScale() const;
-  void ApplyGain();
+  // `by_player`: the strength setting changed (logged in any log), not the
+  // title's gain (logged with wheel_log or in the dry run).
+  void ApplyGain(bool by_player = false);
   void CreateOnDevice(Effect& effect);
-  void UpdateDeviceEffects();
+  // `why`: for the log line of each effect; `always`: that line in any log.
+  void UpdateDeviceEffects(const char* why, bool always);
   void StartStop(Effect& effect, bool run);
   // The player's settings may change while the game runs (the overlay).
   void FFTick();
@@ -236,7 +250,7 @@ class SDLWheel {
   uint32_t gain_ = kFFGainMax;
   int device_gain_percent_ = -1;    // last SDL_SetHapticGain, -1 = none yet
   float applied_fraction_ = -1.0f;  // GainFraction() when gain was last applied
-  bool applied_flip_ = false;  // wheel_force_feedback_flip_push when the effects were last built
+  FFSettings applied_settings_;     // the settings when the effects were last built
   uint32_t ff_log_lines_ = 0;
   std::string haptic_why_not_;  // a wheel without force feedback: why, for a settings screen
   bool retired_reverse_said_ = false;
@@ -245,8 +259,7 @@ class SDLWheel {
   struct Test {
     bool active = false;
     WheelFFTestKind kind = WheelFFTestKind::kStop;
-    int sdl_id = -1;          // on the device; -1 = none (dry run, refused)
-    bool holds_gain = false;  // the device gain is the test's until it ends
+    int sdl_id = -1;  // on the device; -1 = none (dry run, refused)
     uint64_t end_ms = 0;
   };
   Test test_;
