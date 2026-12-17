@@ -89,6 +89,10 @@ class SettingsDialog : public ImGuiDialog {
   // to config_path). For apps whose config file has a format of its own.
   void SetSaveHandler(std::function<void()> handler) { save_handler_ = std::move(handler); }
 
+  // What the save had to say, shown under the buttons for a few seconds ("Saved",
+  // or why the file could not be written). For a save handler to call.
+  void SetSaveNotice(std::string text, bool is_error);
+
   // Called when the player closes the dialog from the gamepad: B with nothing
   // left to back out of (no open drop-down, no active item). The owner closes
   // the dialog its usual way AFTER this frame; the dialog must not be destroyed
@@ -149,6 +153,9 @@ class SettingsDialog : public ImGuiDialog {
 
   std::filesystem::path config_path_;
   std::function<void()> save_handler_;
+  std::string save_notice_;
+  bool save_notice_is_error_ = false;
+  double save_notice_until_ = 0.0;  // ImGui time
   std::function<void()> close_handler_;
   float reserved_right_ = 0.0f;  // SetReservedRight
 

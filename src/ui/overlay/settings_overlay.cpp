@@ -867,8 +867,11 @@ void SettingsDialog::OnDraw(ImGuiIO& io) {
   // Reserve space for the bottom bar (separator + button row + optional hint).
   const std::vector<std::string> pending = rex::cvar::GetPendingRestartFlags();
   const ImGuiStyle& style = ImGui::GetStyle();
+  if (!save_notice_.empty() && ImGui::GetTime() >= save_notice_until_)
+    save_notice_.clear();
   const float footer = style.ItemSpacing.y + ImGui::GetFrameHeightWithSpacing() +
                        (pending.empty() ? 0.0f : ImGui::GetTextLineHeightWithSpacing()) +
+                       (save_notice_.empty() ? 0.0f : ImGui::GetTextLineHeightWithSpacing()) +
                        (pad ? ImGui::GetTextLineHeightWithSpacing() : 0.0f);
 
   // Left: category tree (disabled while searching, since search spans all cats).
@@ -1053,6 +1056,11 @@ void SettingsDialog::OnDraw(ImGuiIO& io) {
     ImGui::SetTooltip("Reset every setting to its default (cannot be undone)");
   ImGui::SameLine();
   ImGui::TextDisabled("(%s)", config_path_.filename().string().c_str());
+  if (!save_notice_.empty()) {
+    ImGui::TextColored(save_notice_is_error_ ? ImVec4(1.0f, 0.45f, 0.4f, 1.0f)
+                                             : ImVec4(0.55f, 0.9f, 0.55f, 1.0f),
+                       "%s", save_notice_.c_str());
+  }
   if (!pending.empty()) {
     ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.3f, 1.0f),
                        "%zu change(s) need a restart to take effect", pending.size());
@@ -1069,6 +1077,14 @@ void SettingsDialog::OnDraw(ImGuiIO& io) {
   ImGui::End();
   if (font)
     ImGui::PopFont();
+}
+
+void SettingsDialog::SetSaveNotice(std::string text, bool is_error) {
+  save_notice_ = std::move(text);
+  save_notice_is_error_ = is_error;
+  // An error stays long enough to be read; called from the Save button, so
+  // inside a frame.
+  save_notice_until_ = ImGui::GetTime() + (is_error ? 12.0 : 3.0);
 }
 
 }  // namespace rex::ui
