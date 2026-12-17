@@ -363,9 +363,16 @@ class PosixConditionBase {
       if (timeout == std::chrono::milliseconds::max()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
       } else {
-        auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - now);
-        auto sleep_time = std::min(remaining, std::chrono::milliseconds(1));
-        std::this_thread::sleep_for(sleep_time);
+        // In the clock's own unit, not whole milliseconds. An alertable wait
+        // comes here with a 1 ms slice (kAlertablePollSlice): what is left of
+        // it is always under 1 ms, which rounded down to a sleep of nothing,
+        // so the loop spun for the whole slice and the caller came straight
+        // back with the next one. The audio worker waits this way, and took
+        // most of a processor core doing it (measured on a Steam Deck,
+        // 2026-12-17).
+        const std::chrono::steady_clock::duration remaining = end_time - now;
+        std::this_thread::sleep_for(
+            std::min<std::chrono::steady_clock::duration>(remaining, std::chrono::milliseconds(1)));
       }
     }
   }
@@ -1001,7 +1008,10 @@ std::chrono::milliseconds ComputeAlertableWaitTimeout(
   if (deadline == std::chrono::steady_clock::time_point::max()) {
     return kAlertablePollSlice;
   }
-  auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+  // Rounded UP to a whole millisecond: rounded down, the last fraction of a
+  // millisecond before the deadline was a wait of nothing, repeated until the
+  // deadline passed (a spin).
+  auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
       deadline - std::chrono::steady_clock::now());
   if (remaining <= std::chrono::milliseconds::zero()) {
     return std::chrono::milliseconds::zero();
