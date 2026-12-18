@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <mutex>
 #include <queue>
 #include <stack>
@@ -49,6 +50,26 @@ class SDLAudioDriver : public AudioDriver {
   std::queue<float*> frames_queued_ = {};
   std::stack<float*> frames_unused_ = {};
   std::mutex frames_mutex_ = {};
+
+  // Frames of silence played because none was ready (the callback found the
+  // queue empty), and what SubmitFrame has said about them so far. An
+  // under-run is audible as a tick or a crackle; the log is the only place
+  // that says one happened. Guarded by frames_mutex_.
+  uint64_t submitted_frames_ = 0;
+  uint64_t silent_frames_ = 0;
+  uint64_t silent_frames_said_ = 0;
+  uint32_t silent_lines_ = 0;
+  std::chrono::steady_clock::time_point silent_said_at_{};
+  std::chrono::steady_clock::time_point last_submit_{};
+  double longest_gap_ms_ = 0.0;  // between two frames from the title, since the last line
+
+  // Frames the title itself handed over empty, one to four in a row with sound
+  // before and after: a hole in the title's own mix, not an under-run here.
+  // Counted to tell the two apart when a crackle is reported (SubmitFrame).
+  bool frame_before_had_sound_ = false;
+  uint32_t empty_run_ = 0;
+  uint64_t title_holes_ = 0;
+  uint64_t title_holes_said_ = 0;
 };
 
 }  // namespace rex::audio::sdl

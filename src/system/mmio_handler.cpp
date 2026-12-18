@@ -9,6 +9,8 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <chrono>
+#include <thread>
 #include <algorithm>
 #include <cstring>
 #include <utility>
@@ -412,6 +414,47 @@ bool MMIOHandler::ExceptionCallback(arch::Exception* ex) {
     if (cur_access != memory::PageAccess::kNoAccess &&
         (!is_write || cur_access != memory::PageAccess::kReadOnly)) {
       // Another thread has cleared this watch. Abort.
+      //
+      // That answer sends the thread back to the same instruction, which is
+      // right once. A thread that has gone wrong (a jump to an address that is
+      // not code, say) faults again at once, is told "handled" again, and so on
+      // for ever: a whole processor core, nothing in the log, and the fault that
+      // would have said what happened never seen. One such thread ran like that
+      // in every Linux build of a port for months (2026-12). So the same
+      // instruction faulting on the same address thousands of times within one
+      // second is reported, once, and the thread is stopped where it is.
+      //
+      // Within one second, not in all: a healthy thread that polls an address
+      // on a watched page comes through here now and then (another thread
+      // cleared the watch first), and those visits, hours apart, must never add
+      // up. A thread that is really stuck makes them by the hundred thousand a
+      // second.
+      thread_local uint64_t stuck_pc = 0;
+      thread_local uint64_t stuck_address = 0;
+      thread_local uint32_t stuck_count = 0;
+      thread_local std::chrono::steady_clock::time_point stuck_since{};
+      const auto stuck_now = std::chrono::steady_clock::now();
+      if (ex->pc() == stuck_pc && ex->fault_address() == stuck_address &&
+          stuck_now - stuck_since < std::chrono::seconds(1)) {
+        constexpr uint32_t kStuckAfter = 4096;
+        if (++stuck_count >= kStuckAfter) {
+          lock.unlock();
+          REXLOG_ERROR(
+              "A thread is stuck: the instruction at {:016X} faulted {} times within a second on address "
+              "{:016X} ({}), which is not a watched page. The thread is stopped here so that it "
+              "does not use a processor core for nothing; the program may hang. Please report "
+              "this log.",
+              ex->pc(), stuck_count, ex->fault_address(), is_write ? "write" : "read or execute");
+          for (;;) {
+            std::this_thread::sleep_for(std::chrono::hours(24));
+          }
+        }
+      } else {
+        stuck_pc = ex->pc();
+        stuck_address = ex->fault_address();
+        stuck_count = 0;
+        stuck_since = stuck_now;
+      }
       return true;
     }
     // The address is not found within any range, so either a write watch or an

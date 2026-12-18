@@ -60,20 +60,21 @@ void AchievementToastDialog::OnDraw(ImGuiIO& io) {
     alpha = (kDisplaySeconds - age) / 0.5f;
   alpha = std::max(0.0f, std::min(1.0f, alpha));
 
-  const float pad = 16.0f;
-  const float w = 320.0f;
-  ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - w - pad, io.DisplaySize.y - 80.0f - pad),
-                          ImGuiCond_Always);
-  ImGui::SetNextWindowSize(ImVec2(w, 70.0f), ImGuiCond_Always);
+  const float pad = 16.0f * ui_scale_;
+  const float w = 320.0f * ui_scale_;
+  ImGui::SetNextWindowPos(
+      ImVec2(io.DisplaySize.x - w - pad, io.DisplaySize.y - 80.0f * ui_scale_ - pad),
+      ImGuiCond_Always);
+  ImGui::SetNextWindowSize(ImVec2(w, 70.0f * ui_scale_), ImGuiCond_Always);
   ImGui::SetNextWindowBgAlpha(0.88f * alpha);
 
   ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoNav |
                            ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
                            ImGuiWindowFlags_NoInputs;
-  ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 6.0f);
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 6.0f * ui_scale_);
   ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, alpha));
   if (ImGui::Begin("##ach_toast", nullptr, flags)) {
-    constexpr float kIconSize = 44.0f;
+    const float kIconSize = 44.0f * ui_scale_;
     ImmediateTexture* icon = icon_cache_.GetIcon(toast.event.achievement);
     if (icon) {
       ImGui::Image(reinterpret_cast<ImTextureID>(icon), ImVec2(kIconSize, kIconSize));

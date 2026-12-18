@@ -15,6 +15,7 @@
 #include <disruptorplus/multi_threaded_claim_strategy.hpp>
 #include <disruptorplus/ring_buffer.hpp>
 #include <disruptorplus/sequence_barrier.hpp>
+#include <disruptorplus/blocking_wait_strategy.hpp>
 #include <disruptorplus/spin_wait_strategy.hpp>
 
 #include <rex/assert.h>
@@ -26,6 +27,23 @@ namespace dp = disruptorplus;
 namespace rex::thread {
 
 using WaitItem = TimerQueueWaitItem;
+
+// How the timer thread waits for the next timer to come due or a new one to be queued.
+//
+// It used to spin everywhere (spin, yield, and now and then a 1 ms sleep). One timer is always
+// armed, the kernel's 1 ms time stamp, so the thread never had more than a millisecond to wait and
+// spun through most of it: 15 % of a processor core on a Steam Deck for the whole session
+// (profiled 2026-12-18). Blocking on a condition variable until the due time costs next to nothing,
+// and on Linux and macOS it wakes within some tens of microseconds of that time.
+//
+// Windows keeps the spin: a timed wait on a condition variable there is only as fine as the system
+// timer (1 ms at best), and a timer that fires a millisecond or two late is a change to the title's
+// timing that the saving does not justify without measuring it first.
+#if REX_PLATFORM_WIN32
+using TimerWaitStrategy = dp::spin_wait_strategy;
+#else
+using TimerWaitStrategy = dp::blocking_wait_strategy;
+#endif
 
 class TimerQueue {
  public:
@@ -67,9 +85,11 @@ class TimerQueue {
     while (!stop_token.stop_requested()) {
       {
         // Consume new wait items and add them to sorted wait queue
+        // (An hour, not time_point::max(), when nothing is armed: a blocking wait until "max"
+        // overflows in some standard libraries and returns at once.)
         dp::sequence_t available = claim_strategy_.wait_until_published(
             next_sequence, next_sequence - 1,
-            wait_queue_.empty() ? clock::time_point::max() : wait_queue_.front()->due_);
+            wait_queue_.empty() ? clock::now() + std::chrono::hours(1) : wait_queue_.front()->due_);
 
         // Check for timeout
         if (available != next_sequence - 1) {
@@ -142,9 +162,9 @@ class TimerQueue {
   // This ring buffer will be used to introduce timers queued by the public API
   static constexpr size_t kWaitCount = 512;
   dp::ring_buffer<std::shared_ptr<WaitItem>> buffer_;
-  dp::spin_wait_strategy wait_strategy_;
-  dp::multi_threaded_claim_strategy<dp::spin_wait_strategy> claim_strategy_;
-  dp::sequence_barrier<dp::spin_wait_strategy> consumed_;
+  TimerWaitStrategy wait_strategy_;
+  dp::multi_threaded_claim_strategy<TimerWaitStrategy> claim_strategy_;
+  dp::sequence_barrier<TimerWaitStrategy> consumed_;
 
   // This is a _sorted_ (ascending due_) list of active timers managed by a
   // dedicated thread

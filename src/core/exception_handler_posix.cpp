@@ -13,6 +13,8 @@
 
 #if REX_PLATFORM_LINUX || REX_PLATFORM_MAC
 
+#include <chrono>
+#include <thread>
 #include <signal.h>
 
 #include <cstdint>
@@ -203,6 +205,50 @@ static void ExceptionHandlerCallback(int signal_number, siginfo_t* signal_info,
       }
 #endif  // REX_ARCH
       return;
+    }
+  }
+
+  // Nobody took it. Returning from here sends the thread back to the
+  // instruction that faulted, which is right when something has changed in the
+  // meantime (another thread mapped the page) and is otherwise the same fault
+  // again, and again: a thread that has really gone wrong (a jump to an address
+  // that is not code, a null pointer) used to spin here for ever at a whole
+  // processor core, with nothing in the log. One did, in every Linux build of a
+  // port from its v1.2.7 to its v1.2.12 (2026-12): a finished thread unwound by
+  // two unwinding libraries at once. So the same instruction faulting on the
+  // same address thousands of times within one second is said, once, and the
+  // thread is stopped where it is. Stopped, not ended with the program: the
+  // thread of that port was one nobody needed, and the game played on.
+  {
+    thread_local uint64_t stuck_pc = 0;
+    thread_local uint64_t stuck_address = 0;
+    thread_local uint32_t stuck_count = 0;
+    thread_local std::chrono::steady_clock::time_point stuck_since{};
+#if REX_ARCH_AMD64
+    const uint64_t pc = uint64_t(mcontext.gregs[REG_RIP]);
+#elif REX_ARCH_ARM64
+    const uint64_t pc = uint64_t(mcontext.pc);
+#endif
+    const uint64_t address = reinterpret_cast<uint64_t>(signal_info->si_addr);
+    const auto now = std::chrono::steady_clock::now();
+    if (pc == stuck_pc && address == stuck_address && now - stuck_since < std::chrono::seconds(1)) {
+      constexpr uint32_t kStuckAfter = 4096;
+      if (++stuck_count >= kStuckAfter) {
+        REXLOG_ERROR(
+            "A thread is stuck: the instruction at {:016X} faulted {} times within a second "
+            "(signal {}, address {:016X}) and nothing handles it. The thread is stopped here so "
+            "that it does not use a processor core for nothing; the program may hang. Please "
+            "report this log.",
+            pc, stuck_count, signal_number, address);
+        for (;;) {
+          std::this_thread::sleep_for(std::chrono::hours(24));
+        }
+      }
+    } else {
+      stuck_pc = pc;
+      stuck_address = address;
+      stuck_count = 0;
+      stuck_since = now;
     }
   }
 }

@@ -35,11 +35,16 @@ class AchievementToastDialog : public AchievementNotificationDialog {
   // Thread-safe: safe to call from any thread, including guest threads.
   void Push(const rex::system::AchievementEvent& event) override;
 
+  // The notice's box, icon and margins times this (1 = the sizes it has always had). For an app
+  // that draws it in a larger font of its own: the text grows with the font, the box with this.
+  void SetUiScale(float scale) { ui_scale_ = scale > 0.0f ? scale : 1.0f; }
+
  protected:
   void OnDraw(ImGuiIO& io) override;
 
  private:
   static constexpr float kDisplaySeconds = 4.5f;
+  float ui_scale_ = 1.0f;
 
   struct PendingToast {
     rex::system::AchievementEvent event;

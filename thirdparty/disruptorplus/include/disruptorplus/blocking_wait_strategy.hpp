@@ -116,13 +116,14 @@ namespace disruptorplus
             sequence_t result;
             {
                 std::unique_lock<std::mutex> lock(m_mutex);
+                // (rexglue: the same argument order fault as in the overload below.)
                 m_cv.wait_for(
                     lock,
+                    timeout,
                     [&]() -> bool {
                         result = minimum_sequence_after(sequence, count, sequences);
                         return difference(result, sequence) >= 0;
-                    },
-                    timeout);
+                    });
             }
             return result;
         }
@@ -169,13 +170,17 @@ namespace disruptorplus
             sequence_t result;
             {
                 std::unique_lock<std::mutex> lock(m_mutex);
+                // (rexglue: the time comes before the predicate in
+                // std::condition_variable::wait_until; as shipped the two were
+                // the other way round and this overload did not compile. It
+                // had never been instantiated before the timer queue used it.)
                 m_cv.wait_until(
                     lock,
+                    timeoutTime,
                     [&]() -> bool {
                         result = minimum_sequence_after(sequence, count, sequences);
                         return difference(result, sequence) >= 0;
-                    },
-                    timeoutTime);
+                    });
             }
             return result;
         }

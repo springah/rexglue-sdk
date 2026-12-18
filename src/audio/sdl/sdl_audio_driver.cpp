@@ -20,6 +20,7 @@
 #include <rex/cvar.h>
 #include <rex/dbg.h>
 #include <rex/logging.h>
+#include <rex/platform.h>
 #include <rex/perf/counter.h>
 #include <SDL3/SDL.h>
 
@@ -44,6 +45,24 @@ bool SDLAudioDriver::Initialize() {
 
   // Set app name for audio device identification
   SDL_SetAppMetadataProperty(SDL_PROP_APP_METADATA_NAME_STRING, "rexglue");
+
+#if !REX_PLATFORM_WIN32
+  // The device's buffer: two of the title's frames (a frame is 256 samples,
+  // 5.3 ms), not SDL's own choice of 1024 samples at 48 kHz.
+  //
+  // The device takes a whole buffer at a time, and every frame it takes is
+  // asked of the title again at once. With 1024 samples that is four requests
+  // back to back and then nothing for 21 ms, and a title's mixer is written
+  // for a console that asks for one frame every 5.3 ms: it had one frame
+  // ready, not four, and handed over empty ones. On a Steam Deck (PipeWire)
+  // that was 12 to 28 holes of one frame in the first 100 s of one title,
+  // every one at the start of a new sound, heard as crackle; with a buffer of
+  // 256 or 512 samples it was 1, in four runs out of four (2026-12-18). Windows
+  // never had them: its audio system takes about 10 ms at a time whatever is
+  // asked for. Default priority, so SDL_AUDIO_DEVICE_SAMPLE_FRAMES in the
+  // environment still decides for someone whose system needs a larger one.
+  SDL_SetHintWithPriority(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, "512", SDL_HINT_DEFAULT);
+#endif
 
   if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
     REXAPU_ERROR("SDL_InitSubSystem(SDL_INIT_AUDIO) failed: {}", SDL_GetError());
@@ -116,6 +135,23 @@ void SDLAudioDriver::SubmitFrame(uint32_t frame_ptr) {
 
   std::memcpy(output_frame, input_frame, frame_samples_ * sizeof(float));
 
+  // Is this frame silence to the ear? The title's samples are big-endian floats;
+  // anything under -80 dB counts as nothing (a mix at rest is rarely exact zero).
+  bool has_sound = false;
+  {
+    const uint32_t* bits = reinterpret_cast<const uint32_t*>(output_frame);
+    for (uint32_t i = 0; i < frame_samples_; ++i) {
+      const uint32_t b = bits[i];
+      const uint32_t host = (b >> 24) | ((b >> 8) & 0xFF00u) | ((b << 8) & 0xFF0000u) | (b << 24);
+      float sample;
+      std::memcpy(&sample, &host, sizeof(sample));
+      if (sample > 1e-4f || sample < -1e-4f) {
+        has_sound = true;
+        break;
+      }
+    }
+  }
+
   static uint32_t sdl_submit_count = 0;
   if (sdl_submit_count < 10) {
     REXAPU_DEBUG("SDLAudioDriver::SubmitFrame: frame_ptr={:08X} queued_count={}", frame_ptr,
@@ -123,10 +159,63 @@ void SDLAudioDriver::SubmitFrame(uint32_t frame_ptr) {
     sdl_submit_count++;
   }
 
+  uint64_t silent_new = 0;
+  uint64_t holes_new = 0;
+  double gap_ms = 0.0;
+  size_t depth = 0;
   {
     std::unique_lock<std::mutex> guard(frames_mutex_);
+    const auto now = std::chrono::steady_clock::now();
+    if (has_sound) {
+      if (frame_before_had_sound_ && empty_run_ >= 1 && empty_run_ <= 4) {
+        title_holes_ += empty_run_;
+      }
+      frame_before_had_sound_ = true;
+      empty_run_ = 0;
+    } else if (frame_before_had_sound_) {
+      if (++empty_run_ > 4) {
+        frame_before_had_sound_ = false;  // a real silence, not a hole
+      }
+    }
+    if (last_submit_.time_since_epoch().count() != 0) {
+      longest_gap_ms_ = std::max(
+          longest_gap_ms_, std::chrono::duration<double, std::milli>(now - last_submit_).count());
+    }
+    last_submit_ = now;
+    ++submitted_frames_;
     frames_queued_.push(output_frame);
+    depth = frames_queued_.size();
     PROFILE_BUFFER_QUEUE_DEPTH(static_cast<int64_t>(frames_queued_.size()));
+    // At most one line a second, and forty in all: enough to see when and how
+    // often, without a bad system filling the log.
+    if ((silent_frames_ != silent_frames_said_ || title_holes_ != title_holes_said_) &&
+        silent_lines_ < 40 && now - silent_said_at_ >= std::chrono::seconds(1)) {
+      // (Only an under-run counts towards the forty lines: the other line is debug.)
+      if (silent_frames_ == silent_frames_said_) --silent_lines_;
+      silent_new = silent_frames_ - silent_frames_said_;
+      holes_new = title_holes_ - title_holes_said_;
+      title_holes_said_ = title_holes_;
+      silent_frames_said_ = silent_frames_;
+      silent_said_at_ = now;
+      ++silent_lines_;
+      gap_ms = longest_gap_ms_;
+      longest_gap_ms_ = 0.0;
+    }
+  }
+  if (holes_new != 0) {
+    // At debug level: a title's own sounds have such gaps too (two sounds a few
+    // frames apart), so this is a clue for a crackle hunt, not a fault by itself.
+    REXAPU_DEBUG(
+        "Audio: the title handed over {} empty frame(s) with sound before and after (a hole in "
+        "its own mix if it was not meant; none was missing here).",
+        holes_new);
+  }
+  if (silent_new != 0) {
+    REXAPU_WARN(
+        "Audio: {} frame(s) of silence were played because the title had none ready (an "
+        "under-run, heard as a tick). The longest wait for a frame from the title since the "
+        "last such line was {:.0f} ms; {} frame(s) are queued now.",
+        silent_new, gap_ms, depth);
   }
 }
 
@@ -170,6 +259,11 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
     static uint32_t sdl_callback_count = 0;
     std::unique_lock<std::mutex> guard(driver->frames_mutex_);
     if (driver->frames_queued_.empty()) {
+      // Not while the title is only starting: the device runs before the title
+      // does, and the queue is empty until its first frames have come.
+      if (driver->submitted_frames_ >= 32) {
+        ++driver->silent_frames_;
+      }
       if (sdl_callback_count < 10) {
         REXAPU_DEBUG("SDLCallback: no frames queued (silence)");
         sdl_callback_count++;
