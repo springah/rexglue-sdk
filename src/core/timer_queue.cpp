@@ -16,7 +16,6 @@
 #include <disruptorplus/ring_buffer.hpp>
 #include <disruptorplus/sequence_barrier.hpp>
 #include <disruptorplus/blocking_wait_strategy.hpp>
-#include <disruptorplus/spin_wait_strategy.hpp>
 
 #include <rex/assert.h>
 #include <rex/thread.h>
@@ -36,14 +35,15 @@ using WaitItem = TimerQueueWaitItem;
 // (profiled 2026-12-18). Blocking on a condition variable until the due time costs next to nothing,
 // and on Linux and macOS it wakes within some tens of microseconds of that time.
 //
-// Windows keeps the spin: a timed wait on a condition variable there is only as fine as the system
-// timer (1 ms at best), and a timer that fires a millisecond or two late is a change to the title's
-// timing that the saving does not justify without measuring it first.
-#if REX_PLATFORM_WIN32
-using TimerWaitStrategy = dp::spin_wait_strategy;
-#else
+// Windows blocks too since 2026-12-18. It had kept the spin on the guess that a late timer changes
+// the title's timing, but read and measured that does not hold there: the only timer this queue
+// ever carries on Windows is that 1 ms time stamp (guest timers use Win32 waitable timers in
+// threading_win.cpp), its callback writes a value computed from the clock at the moment it runs,
+// so a late tick is a stale value for under a millisecond, never a wrong one, and the spin was no
+// finer anyway: once it yields it sleeps a whole millisecond every 20th turn. The MSVC library's
+// timed wait rounds the time left up to whole milliseconds and waits again if it woke early, so the
+// stamp moves on every 1 to 2 ms instead of every 1 ms; the process sets timeBeginPeriod(1).
 using TimerWaitStrategy = dp::blocking_wait_strategy;
-#endif
 
 class TimerQueue {
  public:
