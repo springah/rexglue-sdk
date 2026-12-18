@@ -61,6 +61,7 @@ class AudioSystem : public system::IAudioSystem {
   virtual void Initialize();
 
   void WorkerThreadMain();
+  void WorkerLoopPaced();
 
   virtual X_STATUS CreateDriver(size_t index, rex::thread::Semaphore* semaphore,
                                 AudioDriver** out_driver) = 0;
@@ -85,6 +86,10 @@ class AudioSystem : public system::IAudioSystem {
     uint32_t wrapped_callback_arg;
     bool in_use;
   } clients_[kMaximumClientCount];
+  // Bumped (under global_critical_region_) whenever a client slot is
+  // registered, unregistered or restored, so that the paced worker loop drops
+  // what it still owed the slot's previous client (2026-12-18).
+  uint32_t client_generation_[kMaximumClientCount] = {};
 
   int FindFreeClient();
 

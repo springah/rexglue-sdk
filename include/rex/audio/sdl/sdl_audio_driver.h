@@ -32,6 +32,9 @@ class SDLAudioDriver : public AudioDriver {
   void SubmitFrame(uint32_t frame_ptr) override;
   void Shutdown();
 
+  int32_t queued_frame_count() override;
+  uint32_t device_buffer_frames() const override { return device_buffer_frames_; }
+
  protected:
   static void SDLCallback(void* userdata, SDL_AudioStream* stream, int additional_amount,
                           int total_amount);
@@ -41,6 +44,9 @@ class SDLAudioDriver : public AudioDriver {
   SDL_AudioStream* sdl_stream_ = nullptr;
   bool sdl_initialized_ = false;
   uint8_t sdl_device_channels_ = 0;
+  // The device's buffer in the title's frames, rounded up; 0 if SDL did not
+  // say. Set once in Initialize (2026-12-18, for the audio worker's pacing).
+  uint32_t device_buffer_frames_ = 0;
 
   static const uint32_t frame_frequency_ = 48000;
   static const uint32_t frame_channels_ = 6;

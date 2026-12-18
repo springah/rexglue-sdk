@@ -23,6 +23,13 @@ class AudioDriver {
 
   virtual void SubmitFrame(uint32_t samples_ptr) = 0;
 
+  // For the audio worker's pacing of the title's callbacks (2026-12-18, see
+  // AudioSystem::WorkerLoopPaced): how many frames wait for the device now (-1
+  // if the driver cannot say), and how many frames the device takes at once
+  // (0 if it cannot say). A frame is the title's 256 samples.
+  virtual int32_t queued_frame_count() { return -1; }
+  virtual uint32_t device_buffer_frames() const { return 0; }
+
  protected:
   inline uint8_t* TranslatePhysical(uint32_t guest_address) const {
     return memory_->TranslatePhysical(guest_address);

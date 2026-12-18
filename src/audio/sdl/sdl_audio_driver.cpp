@@ -112,6 +112,25 @@ bool SDLAudioDriver::Initialize() {
     }
   }
 
+  // How much the device takes at once, in the title's frames (rounded up), for
+  // the audio worker's pacing (2026-12-18): the hint above is only a request,
+  // and the system may give a bigger buffer (Bluetooth, another program).
+  {
+    SDL_AudioSpec device_spec = {};
+    int device_sample_frames = 0;
+    if (SDL_GetAudioDeviceFormat(sdl_device, &device_spec, &device_sample_frames) &&
+        device_sample_frames > 0) {
+      uint64_t at_title_rate = static_cast<uint64_t>(device_sample_frames);
+      if (device_spec.freq > 0 && static_cast<uint32_t>(device_spec.freq) != frame_frequency_) {
+        at_title_rate = at_title_rate * frame_frequency_ / static_cast<uint32_t>(device_spec.freq);
+      }
+      device_buffer_frames_ =
+          static_cast<uint32_t>((at_title_rate + channel_samples_ - 1) / channel_samples_);
+    }
+    REXAPU_DEBUG("SDLAudioDriver: device buffer {} sample frames at {} Hz = {} title frame(s)",
+                 device_sample_frames, device_spec.freq, device_buffer_frames_);
+  }
+
   if (!SDL_ResumeAudioDevice(sdl_device)) {
     REXAPU_ERROR("SDL_ResumeAudioDevice() failed: {}", SDL_GetError());
     return false;
@@ -217,6 +236,11 @@ void SDLAudioDriver::SubmitFrame(uint32_t frame_ptr) {
         "last such line was {:.0f} ms; {} frame(s) are queued now.",
         silent_new, gap_ms, depth);
   }
+}
+
+int32_t SDLAudioDriver::queued_frame_count() {
+  std::unique_lock<std::mutex> guard(frames_mutex_);
+  return static_cast<int32_t>(frames_queued_.size());
 }
 
 void SDLAudioDriver::Shutdown() {
