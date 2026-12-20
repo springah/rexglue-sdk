@@ -26,6 +26,9 @@ REXCVAR_DECLARE(bool, log_noisy);
 REXCVAR_DECLARE(int32_t, log_flush_interval);
 REXCVAR_DECLARE(int32_t, log_max_file_size_mb);
 REXCVAR_DECLARE(int32_t, log_max_files);
+REXCVAR_DECLARE(bool, log_async);
+REXCVAR_DECLARE(int32_t, log_test_write_delay_ms);
+REXCVAR_DECLARE(int32_t, log_test_error_after_lines);
 
 namespace rex {
 
@@ -77,8 +80,22 @@ void ShutdownLogging();
  * Use before a hard process exit (std::_Exit) when other threads may still be
  * logging: unlike ShutdownLogging it leaves the registry and sinks intact, so a
  * concurrent logger cannot hit freed state.
+ *
+ * With the background file writer (cvar log_async) this also drains it: it
+ * returns when every line logged before the call is written and flushed to the
+ * file, or after at most 2 seconds (a dead disk cannot hang the exit).
  */
 void FlushLogging();
+
+/**
+ * Drain the background log file writer from a fault handler, just before the
+ * process may die: waits (at most 2 seconds) until every queued line is in the
+ * file. Takes no lock of the logging registry and frees nothing. Not
+ * async-signal-safe (it waits on a std::mutex / std::condition_variable), so call
+ * it only where logging itself was already being done. Does nothing when the
+ * writer is off or the calling thread faulted inside the writer.
+ */
+void FlushLoggingFromFaultHandler();
 
 /**
  * Register a new log category at runtime.

@@ -16,6 +16,7 @@
 #include "platform_win.h"
 
 #include <rex/assert.h>
+#include <rex/logging/api.h>
 #include <rex/math.h>
 
 namespace rex::arch {
@@ -98,6 +99,10 @@ LONG CALLBACK ExceptionHandlerCallback(PEXCEPTION_POINTERS ex_info) {
       return EXCEPTION_CONTINUE_EXECUTION;
     }
   }
+  // An access violation or illegal instruction nobody here handles usually ends
+  // the process: put the lines still waiting for the background log writer on
+  // disk first (bounded wait; nothing when the queue is already empty).
+  rex::FlushLoggingFromFaultHandler();
   return EXCEPTION_CONTINUE_SEARCH;
 }
 
