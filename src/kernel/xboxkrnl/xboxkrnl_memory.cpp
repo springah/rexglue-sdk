@@ -15,6 +15,7 @@
 #include <cstring>
 
 #include <rex/assert.h>
+#include <rex/cvar.h>
 #include <rex/kernel/xboxkrnl/private.h>
 #include <rex/logging.h>
 #include <rex/math.h>
@@ -22,6 +23,24 @@
 #include <rex/types.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/xtypes.h>
+
+// A title can write a little past the end of a physical allocation and get
+// away with it on a console, where nothing it cares about happens to follow.
+// Here the allocator packs blocks tightly, top down, so the same overrun lands
+// in whatever was allocated just before. Seen in 58410AC2 (SEGA Rally Online
+// Arcade): the loading movie's frame buffer, 0x195000 bytes from XPhysicalAlloc
+// with 4 KB pages, is overrun with pixel data that lands in XAudio2's XMA
+// playback pool right after it, and the audio thread then faults in the XMA
+// HAL about 170 s into the attract loop (the overrun there is three 4 KB
+// pages: two pages of slack still crash, three do not). With slack the overrun
+// falls into unused pages. Off by default: it costs address space and memory, and no
+// other title has needed it.
+REXCVAR_DEFINE_INT32(physical_alloc_slack, 0, "Memory",
+                     "Unused bytes kept after each physical allocation of 64 KB or more (rounded "
+                     "up to the allocation's page size). 0 = none. For titles that write past the "
+                     "end of a buffer.")
+    .range(0, 16 * 1024 * 1024)
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
 namespace rex::kernel::xboxkrnl {
 using namespace rex::system;
@@ -378,6 +397,15 @@ u32 MmAllocatePhysicalMemoryEx_entry(u32 flags, u32 region_size, u32 protect_bit
   // Round up the region size and alignment to the next page.
   uint32_t adjusted_size = rex::round_up(region_size, page_size);
   uint32_t adjusted_alignment = rex::round_up(alignment, page_size);
+
+  // Room after the block for a title that overruns it (see physical_alloc_slack).
+  // The whole region, slack included, is one allocation: it is released as one
+  // and MmQueryAllocationSize reports it all.
+  // Not for 16 MB pages: rounding the slack up to one would cost a whole page.
+  const int32_t slack = REXCVAR_GET(physical_alloc_slack);
+  if (slack > 0 && adjusted_size >= 0x10000 && page_size <= 64 * 1024) {
+    adjusted_size += rex::round_up(static_cast<uint32_t>(slack), page_size);
+  }
 
   uint32_t allocation_type = memory::kMemoryAllocationReserve | memory::kMemoryAllocationCommit;
   uint32_t protect = FromXdkProtectFlags(protect_bits);
