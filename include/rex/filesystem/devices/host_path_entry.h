@@ -32,6 +32,16 @@ class HostPathEntry : public Entry {
 
   const std::filesystem::path& host_path() const { return host_path_; }
 
+  // From now on this file's reads come from another file on the host, and its size and times
+  // with them; its name and place in the guest's tree stay as they are. For a port that lets the
+  // player put a file of their own in place of one of the game's (a song), decided before the
+  // title starts. Files only. False, and nothing changed, when the other file cannot be read.
+  // Call it ONLY before the title starts: Open reads the path without the lock. If the other
+  // file cannot be opened later, Open goes back to the game's own file for good.
+  bool RedirectToHostFile(const std::filesystem::path& host_file);
+  // The game's own file when RedirectToHostFile changed this entry; empty otherwise.
+  const std::filesystem::path& original_host_path() const { return original_host_path_; }
+
   X_STATUS Open(uint32_t desired_access, File** out_file) override;
   bool Truncate() override;
 
@@ -53,6 +63,7 @@ class HostPathEntry : public Entry {
   X_STATUS RenameEntryInternal(const std::vector<std::string_view>& path_parts) override;
 
   std::filesystem::path host_path_;
+  std::filesystem::path original_host_path_;
 };
 
 }  // namespace rex::filesystem

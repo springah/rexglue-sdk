@@ -50,7 +50,35 @@ HostPathEntry* HostPathEntry::Create(Device* device, Entry* parent,
   return entry;
 }
 
+bool HostPathEntry::RedirectToHostFile(const std::filesystem::path& host_file) {
+  if (attributes_ & kFileAttributeDirectory) {
+    return false;
+  }
+  rex::filesystem::FileInfo file_info;
+  if (!rex::filesystem::GetInfo(host_file, &file_info) ||
+      file_info.type != rex::filesystem::FileInfo::Type::kFile) {
+    return false;
+  }
+  auto global_lock = global_critical_region_.Acquire();
+  if (original_host_path_.empty()) {
+    original_host_path_ = host_path_;
+  }
+  host_path_ = host_file;
+  size_ = file_info.total_size;
+  allocation_size_ = rex::round_up(file_info.total_size, device_->bytes_per_sector());
+  create_timestamp_ = file_info.create_timestamp;
+  access_timestamp_ = file_info.access_timestamp;
+  write_timestamp_ = file_info.write_timestamp;
+  REXFS_INFO("VFS: {} now reads {} instead of {}", path_, rex::path_to_utf8(host_path_),
+             rex::path_to_utf8(original_host_path_));
+  return true;
+}
+
 X_STATUS HostPathEntry::Open(uint32_t desired_access, File** out_file) {
+  if (!original_host_path_.empty()) {
+    REXFS_INFO("VFS: {} opened from {} (in place of the game's own file)", path_,
+               rex::path_to_utf8(host_path_));
+  }
   if (is_read_only() &&
       (desired_access & (FileAccess::kFileWriteData | FileAccess::kFileAppendData))) {
     REXFS_ERROR("Attempting to open file for write access on read-only device");
@@ -58,6 +86,27 @@ X_STATUS HostPathEntry::Open(uint32_t desired_access, File** out_file) {
   }
   auto file_handle = rex::filesystem::FileHandle::OpenExisting(
       host_path_, desired_access, static_cast<HostPathDevice*>(device_)->allow_share_delete());
+  if (!file_handle && !original_host_path_.empty()) {
+    // The file put in place cannot be opened any more (deleted or locked while the title runs):
+    // back to the game's own file, for good, with its own size and times.
+    REXFS_WARN("VFS: {} could not be opened from {}; the game's own file is used again", path_,
+               rex::path_to_utf8(host_path_));
+    {
+      auto global_lock = global_critical_region_.Acquire();
+      host_path_ = original_host_path_;
+      original_host_path_.clear();
+      rex::filesystem::FileInfo file_info;
+      if (rex::filesystem::GetInfo(host_path_, &file_info)) {
+        size_ = file_info.total_size;
+        allocation_size_ = rex::round_up(file_info.total_size, device_->bytes_per_sector());
+        create_timestamp_ = file_info.create_timestamp;
+        access_timestamp_ = file_info.access_timestamp;
+        write_timestamp_ = file_info.write_timestamp;
+      }
+    }
+    file_handle = rex::filesystem::FileHandle::OpenExisting(
+        host_path_, desired_access, static_cast<HostPathDevice*>(device_)->allow_share_delete());
+  }
   if (!file_handle) {
     // TODO(benvanik): pick correct response.
     return X_STATUS_NO_SUCH_FILE;
