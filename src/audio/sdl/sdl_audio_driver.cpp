@@ -238,6 +238,32 @@ void SDLAudioDriver::SubmitFrame(uint32_t frame_ptr) {
   }
 }
 
+void SDLAudioDriver::SetPaused(bool paused) {
+  std::unique_lock<std::mutex> guard(frames_mutex_);
+  if (paused) {
+    if (pause_state_ == PauseState::kRunning) {
+      REXAPU_INFO("Audio: paused; the {} frame(s) queued play out, then silence", frames_queued_.size());
+      faded_out_ = false;
+    }
+    pause_state_ = PauseState::kPaused;
+    return;
+  }
+  if (pause_state_ == PauseState::kRunning) {
+    return;
+  }
+  const bool stopped = faded_out_ || paused_silent_frames_ > 0;
+  REXAPU_INFO("Audio: resumed after {} frame(s) of silence for the pause{}", paused_silent_frames_,
+              stopped ? "" : " (the sound never stopped: carried on as it was)");
+  paused_silent_frames_ = 0;
+  // A pause shorter than the queue: the sound never stopped, so it carries on
+  // as it is, with no wait and no fade in (nothing was faded out).
+  pause_state_ = stopped ? PauseState::kStarting : PauseState::kRunning;
+  starting_since_ = std::chrono::steady_clock::now();
+  // The time paused is no wait for the title (the under-run line's "longest wait").
+  last_submit_ = {};
+  longest_gap_ms_ = 0.0;
+}
+
 int32_t SDLAudioDriver::queued_frame_count() {
   std::unique_lock<std::mutex> guard(frames_mutex_);
   return static_cast<int32_t>(frames_queued_.size());
@@ -279,13 +305,44 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
     REXAPU_ERROR("SDLAudioDriver::SDLCallback failed to allocate {} samples", sample_count);
     return;
   }
+  const int channels = std::max<int>(driver->sdl_device_channels_, 1);
+  // A frame faded in or out over its 256 samples (SetPaused): no click where
+  // the title's sound stops for a pause or starts again after one.
+  const auto ramp = [&](bool in) {
+    for (uint32_t s = 0; s < channel_samples_; ++s) {
+      const float t = (static_cast<float>(s) + 0.5f) / static_cast<float>(channel_samples_);
+      const float gain = in ? t : 1.0f - t;
+      for (int c = 0; c < channels; ++c) {
+        data[s * channels + c] *= gain;
+      }
+    }
+  };
   while (additional_amount > 0) {
     static uint32_t sdl_callback_count = 0;
     std::unique_lock<std::mutex> guard(driver->frames_mutex_);
-    if (driver->frames_queued_.empty()) {
+    bool fade_in = false;
+    if (driver->pause_state_ == PauseState::kStarting) {
+      const size_t queued = driver->frames_queued_.size();
+      // The device's whole buffer and two more: a device that takes its buffer at once
+      // (two frames on Linux) found the queue empty right after a start of only two
+      // (one under-run frame, seen once in WSL, 2026-12-22).
+      const size_t start_frames =
+          std::max<size_t>(kStartFrames, static_cast<size_t>(driver->device_buffer_frames_) + 2);
+      if (queued >= start_frames ||
+          (queued >= 1 &&
+           std::chrono::steady_clock::now() - driver->starting_since_ >= kStartWait)) {
+        driver->pause_state_ = PauseState::kRunning;
+        fade_in = true;
+      }
+    }
+    const bool held = driver->pause_state_ != PauseState::kRunning;
+    if (driver->frames_queued_.empty() || driver->pause_state_ == PauseState::kStarting) {
       // Not while the title is only starting: the device runs before the title
-      // does, and the queue is empty until its first frames have come.
-      if (driver->submitted_frames_ >= 32) {
+      // does, and the queue is empty until its first frames have come. Nor
+      // while the title is held still: that silence is the pause, not a fault.
+      if (held) {
+        ++driver->paused_silent_frames_;
+      } else if (driver->submitted_frames_ >= 32) {
         ++driver->silent_frames_;
       }
       if (sdl_callback_count < 10) {
@@ -301,6 +358,9 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
     } else {
       auto buffer = driver->frames_queued_.front();
       driver->frames_queued_.pop();
+      // The last frame the title made before a pause.
+      const bool fade_out =
+          driver->pause_state_ == PauseState::kPaused && driver->frames_queued_.empty();
       if (REXCVAR_GET(audio_mute)) {
         std::memset(data, 0, len);
       } else {
@@ -314,6 +374,12 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
           default:
             assert_unhandled_case(driver->sdl_device_channels_);
             break;
+        }
+        if (fade_in || fade_out) {
+          ramp(fade_in);
+        }
+        if (fade_out) {
+          driver->faded_out_ = true;
         }
       }
       if (!SDL_PutAudioStreamData(stream, data, len)) {

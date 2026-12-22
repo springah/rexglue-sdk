@@ -34,6 +34,7 @@ class SDLAudioDriver : public AudioDriver {
 
   int32_t queued_frame_count() override;
   uint32_t device_buffer_frames() const override { return device_buffer_frames_; }
+  void SetPaused(bool paused) override;
 
  protected:
   static void SDLCallback(void* userdata, SDL_AudioStream* stream, int additional_amount,
@@ -76,6 +77,21 @@ class SDLAudioDriver : public AudioDriver {
   uint32_t empty_run_ = 0;
   uint64_t title_holes_ = 0;
   uint64_t title_holes_said_ = 0;
+
+  // SetPaused (the title held still by the app). Guarded by frames_mutex_.
+  // kPaused: the frames already queued play out, the last one faded to
+  // nothing, then silence that is not an under-run. kStarting (after Resume):
+  // silence until the title has queued the device's buffer and two frames more
+  // (at least kStartFrames) again (or kStartWait has
+  // passed with at least one), then the first frame fades in, so the device
+  // neither under-runs nor clicks at either end.
+  enum class PauseState { kRunning, kPaused, kStarting };
+  PauseState pause_state_ = PauseState::kRunning;
+  std::chrono::steady_clock::time_point starting_since_{};
+  uint64_t paused_silent_frames_ = 0;  // silence played while paused or starting
+  bool faded_out_ = false;             // this pause faded the title's last frame out
+  static constexpr size_t kStartFrames = 2;
+  static constexpr auto kStartWait = std::chrono::milliseconds(30);
 };
 
 }  // namespace rex::audio::sdl

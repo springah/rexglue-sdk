@@ -71,6 +71,9 @@ class InputDriver {
   virtual X_RESULT WheelFFSetGain(uint32_t /*user_index*/, uint32_t /*gain*/) {
     return X_ERROR_DEVICE_NOT_CONNECTED;
   }
+  // Force feedback: no force at all while the app holds the title still (true),
+  // the title's own again after (false). The title's effects and gain are kept.
+  virtual void WheelFFHold(uint32_t /*user_index*/, bool /*held*/) {}
 
   // Setting the wheel up from a settings screen (rex/input/wheel.h). Safe to
   // call from any thread (a UI's render thread); a driver without a wheel
@@ -112,6 +115,16 @@ class InputDriver {
     gamepads_claimed_callback_ = gamepads_claimed_callback;
   }
 
+  // The keyboard and mouse counterpart: true from the callback while something
+  // that is not the title has them (an app's menu that holds the title still).
+  // A driver that reads the keyboard and mouse then answers the title as when it
+  // is not active, and a key still held when the claim ends stays hidden from
+  // the title until it is let go, as a gamepad button does after a claim.
+  // Called from the threads the title reads its input on.
+  void set_keyboard_claimed_callback(std::function<bool()> keyboard_claimed_callback) {
+    keyboard_claimed_callback_ = keyboard_claimed_callback;
+  }
+
   // Whether this driver's buttons and sticks come from gamepads (as opposed to
   // the keyboard and mouse).
   virtual bool ReadsGamepads() const { return true; }
@@ -128,11 +141,16 @@ class InputDriver {
     return gamepads_claimed_callback_ && ReadsGamepads() && gamepads_claimed_callback_();
   }
 
+  // Whether something that is not the title has this driver's keyboard and mouse now.
+  bool keyboard_claimed() const {
+    return keyboard_claimed_callback_ && !ReadsGamepads() && keyboard_claimed_callback_();
+  }
+
   bool is_active() const {
     if (is_active_callback_ && !is_active_callback_()) {
       return false;
     }
-    return !gamepads_claimed();
+    return !gamepads_claimed() && !keyboard_claimed();
   }
 
  private:
@@ -140,6 +158,7 @@ class InputDriver {
   size_t window_z_order_;
   std::function<bool()> is_active_callback_ = nullptr;
   std::function<bool()> gamepads_claimed_callback_ = nullptr;
+  std::function<bool()> keyboard_claimed_callback_ = nullptr;
 };
 
 }  // namespace rex::input

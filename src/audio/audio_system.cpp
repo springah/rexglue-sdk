@@ -585,6 +585,19 @@ void AudioSystem::Pause() {
   pause_fence_.Wait();
 
   xma_decoder_->Pause();
+
+  // The worker is parked: no frame comes from the title now. The drivers keep
+  // their devices running on silence that is not an under-run.
+  SetDriversPaused(true);
+}
+
+void AudioSystem::SetDriversPaused(bool paused) {
+  auto global_lock = global_critical_region_.Acquire();
+  for (size_t i = 0; i < kMaximumClientCount; ++i) {
+    if (clients_[i].in_use && clients_[i].driver) {
+      clients_[i].driver->SetPaused(paused);
+    }
+  }
 }
 
 void AudioSystem::Resume() {
@@ -592,6 +605,9 @@ void AudioSystem::Resume() {
     return;
   }
   paused_ = false;
+
+  // Before the worker asks the title for frames again.
+  SetDriversPaused(false);
 
   resume_event_->Set();
 

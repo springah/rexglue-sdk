@@ -1674,7 +1674,7 @@ void SDLWheel::CloseHaptic() {
 }
 
 float SDLWheel::GainFraction() const {
-  if (!REXCVAR_GET(wheel_force_feedback)) {
+  if (!REXCVAR_GET(wheel_force_feedback) || ff_held_) {
     return 0.0f;
   }
   const float title =
@@ -2134,6 +2134,20 @@ bool SDLWheel::FFOperate(const FFOperation* operations, size_t count) {
     REXLOG_WARN("wheel: force feedback: {}", changes);
   }
   return true;
+}
+
+void SDLWheel::FFHold(bool held) {
+  if (held == ff_held_) {
+    return;
+  }
+  ff_held_ = held;
+  // The same in-place update as a change of the game's gain (ApplyGain): the
+  // effects stay made and keep their running state, only their force goes to
+  // nothing and comes back.
+  applied_fraction_ = GainFraction();
+  if (has_force_feedback() && !effects_.empty()) {
+    UpdateDeviceEffects(held ? "the game is held still (no force)" : "the game carries on", true);
+  }
 }
 
 bool SDLWheel::FFSetGain(uint32_t gain) {

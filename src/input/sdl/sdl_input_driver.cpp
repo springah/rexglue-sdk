@@ -253,6 +253,14 @@ X_RESULT SDLInputDriver::WheelFFOperate(uint32_t user_index, const FFOperation* 
   return wheel_.FFOperate(operations, count) ? X_ERROR_SUCCESS : X_ERROR_DEVICE_NOT_CONNECTED;
 }
 
+void SDLInputDriver::WheelFFHold(uint32_t user_index, bool held) {
+  if (!WheelReachable(user_index)) {
+    return;
+  }
+  auto guard = DrainAndLock();
+  wheel_.FFHold(held);
+}
+
 X_RESULT SDLInputDriver::WheelFFSetGain(uint32_t user_index, uint32_t gain) {
   if (!WheelReachable(user_index)) {
     return X_ERROR_DEVICE_NOT_CONNECTED;

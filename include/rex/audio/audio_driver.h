@@ -30,6 +30,12 @@ class AudioDriver {
   virtual int32_t queued_frame_count() { return -1; }
   virtual uint32_t device_buffer_frames() const { return 0; }
 
+  // AudioSystem::Pause / Resume (the title held still by the app): no frame
+  // comes from the title until Resume. A driver keeps its device running and
+  // plays silence meanwhile, which is not an under-run. Called after the audio
+  // worker has stopped (paused = true) and before it starts again (false).
+  virtual void SetPaused(bool /*paused*/) {}
+
  protected:
   inline uint8_t* TranslatePhysical(uint32_t guest_address) const {
     return memory_->TranslatePhysical(guest_address);

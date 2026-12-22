@@ -52,6 +52,10 @@ class AudioSystem : public system::IAudioSystem {
   bool Restore(stream::ByteStream* stream);
 
   bool is_paused() const { return paused_; }
+  // The title's sound held still (an app's menu): the worker stops asking the
+  // title for frames and the XMA decoder stops; each driver is told
+  // (AudioDriver::SetPaused) and keeps its device playing silence. Resume
+  // carries on from the same place. Not reentrant; call both from one thread.
   void Pause();
   void Resume();
 
@@ -92,6 +96,7 @@ class AudioSystem : public system::IAudioSystem {
   uint32_t client_generation_[kMaximumClientCount] = {};
 
   int FindFreeClient();
+  void SetDriversPaused(bool paused);
 
   std::unique_ptr<rex::thread::Semaphore> client_semaphores_[kMaximumClientCount];
   // Event is always there in case we have no clients.

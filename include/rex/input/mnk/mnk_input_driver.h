@@ -33,6 +33,9 @@ class MnkInputDriver final : public InputDriver,
   X_RESULT GetCapabilities(uint32_t user_index, uint32_t flags,
                            X_INPUT_CAPABILITIES* out_caps) override;
   X_RESULT GetState(uint32_t user_index, X_INPUT_STATE* out_state) override;
+  // What is held, whatever the title may see (claims, active callback); for the
+  // app's own readers. Moves no packet number and takes no mouse movement.
+  X_RESULT GetRawState(uint32_t user_index, X_INPUT_STATE* out_state) override;
   X_RESULT SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration) override;
   X_RESULT GetKeystroke(uint32_t user_index, uint32_t flags,
                         X_INPUT_KEYSTROKE* out_keystroke) override;
@@ -60,6 +63,8 @@ class MnkInputDriver final : public InputDriver,
   void CenterCursor();
   void UpdateMouseCapture();
   void SetKeyState(uint16_t vk, bool down);
+  // The real keys held plus the scripted ones (MNK_KEY_SCRIPT). Under state_mutex_.
+  void KeysHeldLocked(bool (&keys)[256]);
   void EnqueueKeystroke(uint16_t vk_pad, bool down);
   // Enqueue VK_PAD_* keystrokes (for XInputGetKeystroke / menu input) for every
   // controller bind whose configured key matches the given physical key.
@@ -69,6 +74,10 @@ class MnkInputDriver final : public InputDriver,
 
   std::mutex state_mutex_;
   bool key_down_[256] = {};
+  // Keys held when the app gave the keyboard back, hidden from the title until
+  // let go (InputDriver::set_keyboard_claimed_callback). Under state_mutex_.
+  bool held_at_release_[256] = {};
+  bool was_claimed_ = false;
 
   // Mouse delta tracking
   int32_t mouse_dx_ = 0;

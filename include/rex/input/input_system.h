@@ -42,6 +42,9 @@ class InputSystem : public system::IInputSystem {
   // For the gamepad drivers only (InputDriver::set_gamepads_claimed_callback):
   // true while a dialog navigated with the pad has the gamepads.
   void SetGamepadsClaimedCallback(std::function<bool()> callback);
+  // For the keyboard and mouse driver only (InputDriver::set_keyboard_claimed_callback):
+  // true while the app has the keyboard and mouse (a menu that holds the title still).
+  void SetKeyboardClaimedCallback(std::function<bool()> callback);
 
   // A chord of buttons the app keeps for itself (Start+Back to open its
   // settings, say), read by the app through GetRawState. The title must not act
@@ -77,6 +80,8 @@ class InputSystem : public system::IInputSystem {
   X_RESULT WheelFFSetEffects(uint32_t user_index, const FFEffect* effects, size_t count);
   X_RESULT WheelFFOperate(uint32_t user_index, const FFOperation* operations, size_t count);
   X_RESULT WheelFFSetGain(uint32_t user_index, uint32_t gain);
+  // No wheel force while the app holds the title still (InputDriver::WheelFFHold).
+  void WheelFFHold(uint32_t user_index, bool held);
 
   // Setting the wheel up from a settings screen (InputDriver::GetWheelSetupInfo
   // and the WheelCapture* calls): the first driver that holds a wheel answers.

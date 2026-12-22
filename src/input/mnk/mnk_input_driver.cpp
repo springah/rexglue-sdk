@@ -225,6 +225,11 @@ X_RESULT MnkInputDriver::GetCapabilities(uint32_t user_index, uint32_t flags,
   return X_ERROR_SUCCESS;
 }
 
+// Below: the pad a set of held keys makes, by the keybind_* settings.
+static uint16_t ButtonsFromKeys(const bool (&keys)[256]);
+static void LeftStickFromKeys(const bool (&keys)[256], int32_t* lx, int32_t* ly);
+static void RightStickKeys(const bool (&keys)[256], int32_t* rx, int32_t* ry);
+
 X_RESULT MnkInputDriver::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
   if (!IsEnabled() || user_index != UserIndex()) {
     return X_ERROR_DEVICE_NOT_CONNECTED;
@@ -233,7 +238,33 @@ X_RESULT MnkInputDriver::GetState(uint32_t user_index, X_INPUT_STATE* out_state)
   UpdateMouseCapture();
 
   const std::vector<ScriptedKey>& script = KeyScript();
-  if (script.empty() && (!is_active() || !has_focus_)) {
+  // Asked before the lock: the callbacks are the app's.
+  const bool active = is_active();
+  const bool claimed = keyboard_claimed();
+
+  std::lock_guard lock(state_mutex_);
+
+  bool keys[256];
+  KeysHeldLocked(keys);
+
+  // The app gave the keyboard back (set_keyboard_claimed_callback): a key still
+  // held then (the one that closed its menu, or one held through it) stays
+  // hidden from the title until it is let go. Latched on the claim only, as the
+  // gamepad drivers do, never on the active callback.
+  if (!claimed && was_claimed_) {
+    std::memcpy(held_at_release_, keys, sizeof(keys));
+  }
+  was_claimed_ = claimed;
+  for (size_t i = 0; i < 256; ++i) {
+    held_at_release_[i] = held_at_release_[i] && keys[i];
+    if (held_at_release_[i]) {
+      keys[i] = false;
+    }
+  }
+
+  // Scripted keys need no focus (an unattended run), but they obey the same
+  // "is the title allowed to see the keyboard" rule as real ones.
+  if (!active || (script.empty() && !has_focus_)) {
     if (out_state) {
       std::memset(out_state, 0, sizeof(*out_state));
       out_state->packet_number = packet_number_;
@@ -241,66 +272,14 @@ X_RESULT MnkInputDriver::GetState(uint32_t user_index, X_INPUT_STATE* out_state)
     return X_ERROR_SUCCESS;
   }
 
-  std::lock_guard lock(state_mutex_);
-
-  // The keys held now: the real ones, plus the scripted ones of a test run.
-  bool keys[256];
-  std::memcpy(keys, key_down_, sizeof(keys));
-  if (!script.empty()) {
-    static const auto t0 = std::chrono::steady_clock::now();
-    const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    for (const ScriptedKey& key : script) {
-      if (t >= key.at && t < key.at + key.hold) {
-        keys[key.vk] = true;
-      }
-    }
-  }
-
-  uint16_t buttons = 0;
-  if (IsBindPressed(keys, REXCVAR_GET(keybind_a)))
-    buttons |= X_INPUT_GAMEPAD_A;
-  if (IsBindPressed(keys, REXCVAR_GET(keybind_b)))
-    buttons |= X_INPUT_GAMEPAD_B;
-  if (IsBindPressed(keys, REXCVAR_GET(keybind_x)))
-    buttons |= X_INPUT_GAMEPAD_X;
-  if (IsBindPressed(keys, REXCVAR_GET(keybind_y)))
-    buttons |= X_INPUT_GAMEPAD_Y;
-  if (IsBindPressed(keys, REXCVAR_GET(keybind_left_shoulder)))
-    buttons |= X_INPUT_GAMEPAD_LEFT_SHOULDER;
-  if (IsBindPressed(keys, REXCVAR_GET(keybind_right_shoulder)))
-    buttons |= X_INPUT_GAMEPAD_RIGHT_SHOULDER;
-  if (IsBindPressed(keys, REXCVAR_GET(keybind_lstick_press)))
-    buttons |= X_INPUT_GAMEPAD_LEFT_THUMB;
-  if (IsBindPressed(keys, REXCVAR_GET(keybind_rstick_press)))
-    buttons |= X_INPUT_GAMEPAD_RIGHT_THUMB;
-  if (IsBindPressed(keys, REXCVAR_GET(keybind_back)))
-    buttons |= X_INPUT_GAMEPAD_BACK;
-  if (IsBindPressed(keys, REXCVAR_GET(keybind_start)))
-    buttons |= X_INPUT_GAMEPAD_START;
-  if (IsBindPressed(keys, REXCVAR_GET(keybind_guide)))
-    buttons |= X_INPUT_GAMEPAD_GUIDE;
-  if (IsBindPressed(keys, REXCVAR_GET(keybind_dpad_up)))
-    buttons |= X_INPUT_GAMEPAD_DPAD_UP;
-  if (IsBindPressed(keys, REXCVAR_GET(keybind_dpad_down)))
-    buttons |= X_INPUT_GAMEPAD_DPAD_DOWN;
-  if (IsBindPressed(keys, REXCVAR_GET(keybind_dpad_left)))
-    buttons |= X_INPUT_GAMEPAD_DPAD_LEFT;
-  if (IsBindPressed(keys, REXCVAR_GET(keybind_dpad_right)))
-    buttons |= X_INPUT_GAMEPAD_DPAD_RIGHT;
+  uint16_t buttons = ButtonsFromKeys(keys);
 
   uint8_t lt = IsBindPressed(keys, REXCVAR_GET(keybind_left_trigger)) ? 0xFF : 0;
   uint8_t rt = IsBindPressed(keys, REXCVAR_GET(keybind_right_trigger)) ? 0xFF : 0;
 
   int32_t lx = 0;
   int32_t ly = 0;
-  if (IsBindPressed(keys, REXCVAR_GET(keybind_lstick_left)))
-    lx -= INT16_MAX;
-  if (IsBindPressed(keys, REXCVAR_GET(keybind_lstick_right)))
-    lx += INT16_MAX;
-  if (IsBindPressed(keys, REXCVAR_GET(keybind_lstick_up)))
-    ly += INT16_MAX;
-  if (IsBindPressed(keys, REXCVAR_GET(keybind_lstick_down)))
-    ly -= INT16_MAX;
+  LeftStickFromKeys(keys, &lx, &ly);
   // mnk_stick_ramp_ms: the keys only say "all the way" or "not at all"; move
   // the stick toward that over the ramp time instead of jumping there. Going
   // through the centre (left held, then right) covers twice the distance.
@@ -334,14 +313,7 @@ X_RESULT MnkInputDriver::GetState(uint32_t user_index, X_INPUT_STATE* out_state)
   mouse_dx_ = 0;
   mouse_dy_ = 0;
   // Right stick keys add to the mouse deflection (clamped below).
-  if (IsBindPressed(keys, REXCVAR_GET(keybind_rstick_left)))
-    rx -= INT16_MAX;
-  if (IsBindPressed(keys, REXCVAR_GET(keybind_rstick_right)))
-    rx += INT16_MAX;
-  if (IsBindPressed(keys, REXCVAR_GET(keybind_rstick_up)))
-    ry += INT16_MAX;
-  if (IsBindPressed(keys, REXCVAR_GET(keybind_rstick_down)))
-    ry -= INT16_MAX;
+  RightStickKeys(keys, &rx, &ry);
 
   auto clamp16 = [](int32_t v) -> int16_t {
     return static_cast<int16_t>(std::clamp(v, (int32_t)INT16_MIN, (int32_t)INT16_MAX));
@@ -360,6 +332,110 @@ X_RESULT MnkInputDriver::GetState(uint32_t user_index, X_INPUT_STATE* out_state)
     out_state->gamepad.thumb_ry = clamp16(ry);
   }
   return X_ERROR_SUCCESS;
+}
+
+// What is held on the keyboard now (real and scripted keys), whether or not the
+// title may see it: for the app's own readers (a list navigated with the
+// keyboard while the title is held, the Start+Back chord). No mouse movement is
+// consumed, no stick ramp, and the title's packet number does not move.
+X_RESULT MnkInputDriver::GetRawState(uint32_t user_index, X_INPUT_STATE* out_state) {
+  if (!IsEnabled() || user_index != UserIndex()) {
+    return X_ERROR_DEVICE_NOT_CONNECTED;
+  }
+  std::lock_guard lock(state_mutex_);
+  bool keys[256];
+  KeysHeldLocked(keys);
+  if (out_state) {
+    std::memset(out_state, 0, sizeof(*out_state));
+    int32_t lx = 0, ly = 0, rx = 0, ry = 0;
+    LeftStickFromKeys(keys, &lx, &ly);
+    RightStickKeys(keys, &rx, &ry);
+    auto clamp16 = [](int32_t v) -> int16_t {
+      return static_cast<int16_t>(std::clamp(v, (int32_t)INT16_MIN, (int32_t)INT16_MAX));
+    };
+    out_state->packet_number = packet_number_;
+    out_state->gamepad.buttons = ButtonsFromKeys(keys);
+    out_state->gamepad.left_trigger = IsBindPressed(keys, REXCVAR_GET(keybind_left_trigger)) ? 0xFF : 0;
+    out_state->gamepad.right_trigger = IsBindPressed(keys, REXCVAR_GET(keybind_right_trigger)) ? 0xFF : 0;
+    out_state->gamepad.thumb_lx = clamp16(lx);
+    out_state->gamepad.thumb_ly = clamp16(ly);
+    out_state->gamepad.thumb_rx = clamp16(rx);
+    out_state->gamepad.thumb_ry = clamp16(ry);
+  }
+  return X_ERROR_SUCCESS;
+}
+
+// The keys held now: the real ones, plus the scripted ones of a test run
+// (MNK_KEY_SCRIPT, timed from the first read of either kind).
+void MnkInputDriver::KeysHeldLocked(bool (&keys)[256]) {
+  std::memcpy(keys, key_down_, sizeof(key_down_));
+  const std::vector<ScriptedKey>& script = KeyScript();
+  if (!script.empty()) {
+    static const auto t0 = std::chrono::steady_clock::now();
+    const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    for (const ScriptedKey& key : script) {
+      if (t >= key.at && t < key.at + key.hold) {
+        keys[key.vk] = true;
+      }
+    }
+  }
+}
+
+static void LeftStickFromKeys(const bool (&keys)[256], int32_t* lx, int32_t* ly) {
+  if (IsBindPressed(keys, REXCVAR_GET(keybind_lstick_left)))
+    *lx -= INT16_MAX;
+  if (IsBindPressed(keys, REXCVAR_GET(keybind_lstick_right)))
+    *lx += INT16_MAX;
+  if (IsBindPressed(keys, REXCVAR_GET(keybind_lstick_up)))
+    *ly += INT16_MAX;
+  if (IsBindPressed(keys, REXCVAR_GET(keybind_lstick_down)))
+    *ly -= INT16_MAX;
+}
+
+static void RightStickKeys(const bool (&keys)[256], int32_t* rx, int32_t* ry) {
+  if (IsBindPressed(keys, REXCVAR_GET(keybind_rstick_left)))
+    *rx -= INT16_MAX;
+  if (IsBindPressed(keys, REXCVAR_GET(keybind_rstick_right)))
+    *rx += INT16_MAX;
+  if (IsBindPressed(keys, REXCVAR_GET(keybind_rstick_up)))
+    *ry += INT16_MAX;
+  if (IsBindPressed(keys, REXCVAR_GET(keybind_rstick_down)))
+    *ry -= INT16_MAX;
+}
+
+static uint16_t ButtonsFromKeys(const bool (&keys)[256]) {
+  uint16_t buttons = 0;
+  if (IsBindPressed(keys, REXCVAR_GET(keybind_a)))
+    buttons |= X_INPUT_GAMEPAD_A;
+  if (IsBindPressed(keys, REXCVAR_GET(keybind_b)))
+    buttons |= X_INPUT_GAMEPAD_B;
+  if (IsBindPressed(keys, REXCVAR_GET(keybind_x)))
+    buttons |= X_INPUT_GAMEPAD_X;
+  if (IsBindPressed(keys, REXCVAR_GET(keybind_y)))
+    buttons |= X_INPUT_GAMEPAD_Y;
+  if (IsBindPressed(keys, REXCVAR_GET(keybind_left_shoulder)))
+    buttons |= X_INPUT_GAMEPAD_LEFT_SHOULDER;
+  if (IsBindPressed(keys, REXCVAR_GET(keybind_right_shoulder)))
+    buttons |= X_INPUT_GAMEPAD_RIGHT_SHOULDER;
+  if (IsBindPressed(keys, REXCVAR_GET(keybind_lstick_press)))
+    buttons |= X_INPUT_GAMEPAD_LEFT_THUMB;
+  if (IsBindPressed(keys, REXCVAR_GET(keybind_rstick_press)))
+    buttons |= X_INPUT_GAMEPAD_RIGHT_THUMB;
+  if (IsBindPressed(keys, REXCVAR_GET(keybind_back)))
+    buttons |= X_INPUT_GAMEPAD_BACK;
+  if (IsBindPressed(keys, REXCVAR_GET(keybind_start)))
+    buttons |= X_INPUT_GAMEPAD_START;
+  if (IsBindPressed(keys, REXCVAR_GET(keybind_guide)))
+    buttons |= X_INPUT_GAMEPAD_GUIDE;
+  if (IsBindPressed(keys, REXCVAR_GET(keybind_dpad_up)))
+    buttons |= X_INPUT_GAMEPAD_DPAD_UP;
+  if (IsBindPressed(keys, REXCVAR_GET(keybind_dpad_down)))
+    buttons |= X_INPUT_GAMEPAD_DPAD_DOWN;
+  if (IsBindPressed(keys, REXCVAR_GET(keybind_dpad_left)))
+    buttons |= X_INPUT_GAMEPAD_DPAD_LEFT;
+  if (IsBindPressed(keys, REXCVAR_GET(keybind_dpad_right)))
+    buttons |= X_INPUT_GAMEPAD_DPAD_RIGHT;
+  return buttons;
 }
 
 X_RESULT MnkInputDriver::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration) {
@@ -495,23 +571,28 @@ void MnkInputDriver::SetKeyState(uint16_t vk, bool down) {
 void MnkInputDriver::OnKeyDown(rex::ui::KeyEvent& e) {
   if (!IsEnabled() || !has_focus_)
     return;
+  // A key typed while the app has the keyboard is the app's: not queued for the
+  // title, which may not ask for keystrokes until long after (a held title).
+  const bool claimed = keyboard_claimed();
   std::lock_guard lock(state_mutex_);
   uint16_t vk = static_cast<uint16_t>(e.virtual_key());
   bool was_down = (vk < 256) && key_down_[vk];
   SetKeyState(vk, true);
   // Feed XInputGetKeystroke (the menu input path) once per physical press,
   // not on OS auto-repeat, so keyboard can drive Xbox-360-style menus.
-  if (!was_down)
+  if (!was_down && !claimed)
     EnqueueKeystrokesForKey(vk, true);
 }
 
 void MnkInputDriver::OnKeyUp(rex::ui::KeyEvent& e) {
   if (!IsEnabled())
     return;
+  const bool claimed = keyboard_claimed();
   std::lock_guard lock(state_mutex_);
   uint16_t vk = static_cast<uint16_t>(e.virtual_key());
   SetKeyState(vk, false);
-  EnqueueKeystrokesForKey(vk, false);
+  if (!claimed)
+    EnqueueKeystrokesForKey(vk, false);
 }
 
 void MnkInputDriver::OnMouseDown(rex::ui::MouseEvent& e) {

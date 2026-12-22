@@ -68,6 +68,11 @@ class SDLWheel {
   bool FFSetEffects(const FFEffect* effects, size_t count);
   bool FFOperate(const FFOperation* operations, size_t count);
   bool FFSetGain(uint32_t gain);
+  // The title held still by the app: every effect is updated in place to no
+  // force (as at a gain of 0), and back to the title's gain and the player's
+  // settings when released. The title's effects, running state and gain are
+  // left as they were.
+  void FFHold(bool held);
 
   // A settings screen (rex/input/wheel.h). False without a wheel device.
   bool GetSetupInfo(WheelSetupInfo* out);
@@ -270,6 +275,7 @@ class SDLWheel {
   uint32_t gain_ = kFFGainMax;
   int device_gain_percent_ = -1;    // last SDL_SetHapticGain, -1 = none yet
   float applied_fraction_ = -1.0f;  // GainFraction() when gain was last applied
+  bool ff_held_ = false;            // FFHold: no force while the title is held
   FFSettings applied_settings_;     // the settings when the effects were last built
   uint32_t ff_log_lines_ = 0;
   std::string haptic_why_not_;  // a wheel without force feedback: why, for a settings screen

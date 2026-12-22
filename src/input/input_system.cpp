@@ -91,6 +91,12 @@ void InputSystem::SetGamepadsClaimedCallback(std::function<bool()> callback) {
   }
 }
 
+void InputSystem::SetKeyboardClaimedCallback(std::function<bool()> callback) {
+  for (auto& driver : drivers_) {
+    driver->set_keyboard_claimed_callback(callback);
+  }
+}
+
 X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
   return MergeState(user_index, out_state, false);
 }
@@ -360,6 +366,12 @@ X_RESULT InputSystem::WheelFFSetGain(uint32_t user_index, uint32_t gain) {
     }
   }
   return X_ERROR_DEVICE_NOT_CONNECTED;
+}
+
+void InputSystem::WheelFFHold(uint32_t user_index, bool held) {
+  for (auto& driver : drivers_) {
+    driver->WheelFFHold(user_index, held);
+  }
 }
 
 bool InputSystem::GetWheelSetupInfo(uint32_t user_index, WheelSetupInfo* out) {
