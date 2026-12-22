@@ -301,6 +301,7 @@ class Win32Timer : public Win32Handle<Timer> {
   bool SetOnceAt(WClock_::time_point due_time, std::function<void()> opt_callback) override {
     std::lock_guard<std::mutex> lock(mutex_);
     callback_ = std::move(opt_callback);
+    period_100ns_ = 0;
     LARGE_INTEGER due_time_li;
     due_time_li.QuadPart = WClock_::to_file_time(due_time);
     auto completion_routine =
@@ -324,6 +325,29 @@ class Win32Timer : public Win32Handle<Timer> {
     callback_ = std::move(opt_callback);
     LARGE_INTEGER due_time_li;
     due_time_li.QuadPart = WClock_::to_file_time(due_time);
+    if (callback_ && period.count() > 0) {
+      // A repeating timer with a routine is kept on its schedule here: a one-shot, set again at
+      // each due time by the routine itself (CompletionRoutine).
+      //
+      // Windows' own repeat does not hold a period. It sets the next expiry from the moment it
+      // handled the last one, and it handles expiries on its clock interrupts, so a period that
+      // is not a whole number of those slips to the next interrupt every time. Measured with the
+      // process at 1 ms timer resolution (Sleep(10) taking 10.5 ms): a 16 ms repeating timer's
+      // routine ran 34 times a second, not 62.5, and a 10 ms one 65, not 100. A title that steps
+      // its world from such a routine (SEGA Rally Online Arcade in a race: 0.016 s a call) ran at
+      // 0.56 of its speed. One-shots at start + n * period ran 62.5, 100.0 and 30.3 times a
+      // second for 16, 10 and 33 ms.
+      //
+      // The routine runs on the thread that set the timer, when it waits alertably, as before.
+      // A repeating timer with no routine has nothing to set it again and keeps Windows' repeat.
+      period_100ns_ = int64_t(period.count()) * 10000;
+      next_due_100ns_ = due_time_li.QuadPart;
+      return SetWaitableTimer(handle_, &due_time_li, 0,
+                              reinterpret_cast<PTIMERAPCROUTINE>(CompletionRoutine), this, FALSE)
+                 ? true
+                 : false;
+    }
+    period_100ns_ = 0;
     auto completion_routine =
         callback_ ? reinterpret_cast<PTIMERAPCROUTINE>(CompletionRoutine) : NULL;
     return SetWaitableTimer(handle_, &due_time_li, int32_t(period.count()), completion_routine,
@@ -336,6 +360,7 @@ class Win32Timer : public Win32Handle<Timer> {
     // Reset the callback immediately so that any completions don't call it.
     std::lock_guard<std::mutex> lock(mutex_);
     callback_ = nullptr;
+    period_100ns_ = 0;
     return CancelWaitableTimer(handle_) ? true : false;
   }
 
@@ -346,12 +371,30 @@ class Win32Timer : public Win32Handle<Timer> {
     {
       std::lock_guard<std::mutex> lock(timer->mutex_);
       callback = timer->callback_;
+      if (timer->period_100ns_ > 0 && callback) {
+        // The next expiry of a repeating timer: the next point of its schedule that is still to
+        // come (see SetRepeatingAt). Set before the callback runs, which may set the timer anew.
+        FILETIME now_ft;
+        GetSystemTimePreciseAsFileTime(&now_ft);
+        const int64_t now = (int64_t(now_ft.dwHighDateTime) << 32) | now_ft.dwLowDateTime;
+        do {
+          timer->next_due_100ns_ += timer->period_100ns_;
+        } while (timer->next_due_100ns_ <= now);
+        LARGE_INTEGER due;
+        due.QuadPart = timer->next_due_100ns_;
+        SetWaitableTimer(timer->handle_, &due, 0,
+                         reinterpret_cast<PTIMERAPCROUTINE>(CompletionRoutine), timer, FALSE);
+      }
     }
-    callback();
+    if (callback) {
+      callback();
+    }
   }
 
   std::mutex mutex_;
   std::function<void()> callback_;
+  int64_t period_100ns_ = 0;     // of a repeating timer with a routine; 0 otherwise
+  int64_t next_due_100ns_ = 0;   // its current due time, as a file time
 };
 
 std::unique_ptr<Timer> Timer::CreateManualResetTimer() {
