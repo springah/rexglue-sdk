@@ -1418,6 +1418,17 @@ constexpr Uint16 kRumblePeriodMs = 40;  // 25 a second: a buzz, not a shove
 // After a refused update the effect is stopped; one try a second to go on.
 constexpr uint64_t kUpdateRefusedMs = 1000;
 
+// SDL's DirectInput code turns a length into microseconds in 32 bits
+// (SDL_dinputhaptic.c, SDL_SYS_ToDIEFFECT: `length * 1000UL`). For
+// SDL_HAPTIC_INFINITY that is 4,294,966,296, 71.6 minutes, and not DirectInput's
+// INFINITE; no length comes out as that, the product being even. So on Windows an
+// effect that has played for an hour is started again, which begins its time
+// anew; one the title updates already after half an hour if there is no force on
+// it just then, so that nothing can be felt.
+constexpr bool kEndlessEnds = REX_PLATFORM_WIN32;
+constexpr uint64_t kPlayAgainMs = 60 * 60 * 1000;
+constexpr uint64_t kPlayAgainQuietMs = 30 * 60 * 1000;
+
 // The log of a streamed force: a line for a change of a quarter of the wheel's
 // force (or to and from none), at most four a second, and a summary a second.
 constexpr float kStreamLogStep = 0.25f;
@@ -2107,6 +2118,7 @@ void SDLWheel::StartStop(Effect& effect, bool run) {
     SDL_SetError("%s", error.c_str());
   }
   effect.playing = play && ok;
+  effect.started_ms = SDL_GetTicks();
   if (!ok && FFSay(true)) {
     REXLOG_WARN("wheel: force feedback effect {} could not be {}: {}", effect.def.id,
                 play ? "started" : "stopped", SDL_GetError());
@@ -2180,6 +2192,7 @@ void SDLWheel::FFTick() {
     ApplyGain(true);  // the game's own gain is applied as it is sent (FFSetGain)
   }
   FFWatch();
+  KeepPlaying();
   SyncRumble();
 }
 
@@ -2466,7 +2479,29 @@ void SDLWheel::ResumeHalted(Effect& effect, bool may_reopen) {
   effect.halted = false;
   effect.running = true;
   effect.playing = true;
+  effect.started_ms = now;
   MarkSent(effect, sdl_effect);
+}
+
+void SDLWheel::KeepPlaying() {
+  if (!kEndlessEnds || !haptic_) {
+    return;
+  }
+  const uint64_t now = SDL_GetTicks();
+  for (Effect& effect : effects_) {
+    if (!effect.playing || effect.sdl_id < 0 || effect.def.duration_ms != 0) {
+      continue;
+    }
+    const uint64_t played = now - effect.started_ms;
+    const bool quiet = effect.streamed && effect.sent_valid &&
+                       effect.sent.type == SDL_HAPTIC_CONSTANT && effect.sent.constant.level == 0;
+    if (played >= kPlayAgainMs || (quiet && played >= kPlayAgainQuietMs)) {
+      StartStop(effect, true);
+      if (!haptic_) {
+        return;  // refused, and a reopening failed
+      }
+    }
+  }
 }
 
 bool SDLWheel::FFWatch() {

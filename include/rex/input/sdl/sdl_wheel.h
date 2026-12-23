@@ -234,6 +234,7 @@ class SDLWheel {
     bool streamed = false;
     bool start_again = false;  // a start came for an effect with an end of its own
     bool waiting = false;      // streamed: no force until the title's next update
+    uint64_t started_ms = 0;   // when the device was last told to play it
     uint64_t update_ms = 0;    // the title's last update
     uint64_t fade_in_ms = 0;   // when the present fade-in began
     // Stopped on the device because it refused an update (or a start): no force
@@ -303,6 +304,9 @@ class SDLWheel {
   // `why`: for the log line of each effect; `always`: that line in any log.
   void UpdateDeviceEffects(const char* why, bool always);
   void StartStop(Effect& effect, bool run);
+  // Starts an effect that has played for a very long time once more, where the
+  // device would otherwise end it (kEndlessEnds).
+  void KeepPlaying();
   // An effect's present value to the device, if the rate limit allows it now
   // (else at the next update or look at the wheel).
   void SendUpdate(Effect& effect, bool may_reopen);
