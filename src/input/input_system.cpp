@@ -359,6 +359,24 @@ X_RESULT InputSystem::WheelFFOperate(uint32_t user_index, const FFOperation* ope
   return X_ERROR_DEVICE_NOT_CONNECTED;
 }
 
+X_RESULT InputSystem::WheelFFUpdateEffect(uint32_t user_index, const FFEffect& effect) {
+  for (auto& driver : drivers_) {
+    if (driver->WheelFFUpdateEffect(user_index, effect) == X_ERROR_SUCCESS) {
+      return X_ERROR_SUCCESS;
+    }
+  }
+  return X_ERROR_DEVICE_NOT_CONNECTED;
+}
+
+X_RESULT InputSystem::WheelFFDeviceControl(uint32_t user_index, uint32_t command) {
+  for (auto& driver : drivers_) {
+    if (driver->WheelFFDeviceControl(user_index, command) == X_ERROR_SUCCESS) {
+      return X_ERROR_SUCCESS;
+    }
+  }
+  return X_ERROR_DEVICE_NOT_CONNECTED;
+}
+
 X_RESULT InputSystem::WheelFFSetGain(uint32_t user_index, uint32_t gain) {
   for (auto& driver : drivers_) {
     if (driver->WheelFFSetGain(user_index, gain) == X_ERROR_SUCCESS) {

@@ -79,6 +79,8 @@ class InputSystem : public system::IInputSystem {
   X_RESULT WheelFFReset(uint32_t user_index);
   X_RESULT WheelFFSetEffects(uint32_t user_index, const FFEffect* effects, size_t count);
   X_RESULT WheelFFOperate(uint32_t user_index, const FFOperation* operations, size_t count);
+  X_RESULT WheelFFUpdateEffect(uint32_t user_index, const FFEffect& effect);
+  X_RESULT WheelFFDeviceControl(uint32_t user_index, uint32_t command);
   X_RESULT WheelFFSetGain(uint32_t user_index, uint32_t gain);
   // No wheel force while the app holds the title still (InputDriver::WheelFFHold).
   void WheelFFHold(uint32_t user_index, bool held);

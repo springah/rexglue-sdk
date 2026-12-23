@@ -261,6 +261,22 @@ void SDLInputDriver::WheelFFHold(uint32_t user_index, bool held) {
   wheel_.FFHold(held);
 }
 
+X_RESULT SDLInputDriver::WheelFFUpdateEffect(uint32_t user_index, const FFEffect& effect) {
+  if (!WheelReachable(user_index)) {
+    return X_ERROR_DEVICE_NOT_CONNECTED;
+  }
+  auto guard = DrainAndLock();
+  return wheel_.FFUpdateEffect(effect) ? X_ERROR_SUCCESS : X_ERROR_DEVICE_NOT_CONNECTED;
+}
+
+X_RESULT SDLInputDriver::WheelFFDeviceControl(uint32_t user_index, uint32_t command) {
+  if (!WheelReachable(user_index)) {
+    return X_ERROR_DEVICE_NOT_CONNECTED;
+  }
+  auto guard = DrainAndLock();
+  return wheel_.FFDeviceControl(command) ? X_ERROR_SUCCESS : X_ERROR_DEVICE_NOT_CONNECTED;
+}
+
 X_RESULT SDLInputDriver::WheelFFSetGain(uint32_t user_index, uint32_t gain) {
   if (!WheelReachable(user_index)) {
     return X_ERROR_DEVICE_NOT_CONNECTED;

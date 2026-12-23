@@ -67,6 +67,15 @@ class InputDriver {
                                   size_t /*count*/) {
     return X_ERROR_DEVICE_NOT_CONNECTED;
   }
+  // Force feedback: change an effect that is defined, playing or not, in place.
+  // Made for a title that sends a new value at every step of a race.
+  virtual X_RESULT WheelFFUpdateEffect(uint32_t /*user_index*/, const FFEffect& /*effect*/) {
+    return X_ERROR_DEVICE_NOT_CONNECTED;
+  }
+  // Force feedback: a device command other than the reset (FFDeviceCommand).
+  virtual X_RESULT WheelFFDeviceControl(uint32_t /*user_index*/, uint32_t /*command*/) {
+    return X_ERROR_DEVICE_NOT_CONNECTED;
+  }
   // Force feedback: overall strength, 0..kFFGainMax.
   virtual X_RESULT WheelFFSetGain(uint32_t /*user_index*/, uint32_t /*gain*/) {
     return X_ERROR_DEVICE_NOT_CONNECTED;

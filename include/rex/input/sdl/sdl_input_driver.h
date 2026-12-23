@@ -51,6 +51,8 @@ class SDLInputDriver final : public InputDriver, public rex::ui::WindowListener 
   X_RESULT WheelFFSetEffects(uint32_t user_index, const FFEffect* effects, size_t count) override;
   X_RESULT WheelFFOperate(uint32_t user_index, const FFOperation* operations,
                           size_t count) override;
+  X_RESULT WheelFFUpdateEffect(uint32_t user_index, const FFEffect& effect) override;
+  X_RESULT WheelFFDeviceControl(uint32_t user_index, uint32_t command) override;
   X_RESULT WheelFFSetGain(uint32_t user_index, uint32_t gain) override;
   void WheelFFHold(uint32_t user_index, bool held) override;
 

@@ -182,6 +182,14 @@ struct FFEffect {
   int32_t negative_coefficient = 0;
   uint32_t positive_saturation = 0;  // conditions, 0..255
   uint32_t negative_saturation = 0;
+  // Filled from XInputdFFUpdateEffect only (WheelFFUpdateEffect); an effect
+  // that was only ever defined plays endless and without an envelope. All 0 in
+  // the updates seen so far.
+  uint32_t duration_ms = 0;   // 0 = endless
+  uint32_t attack_level = 0;  // constant force: envelope levels 0..255, lengths in ms
+  uint32_t attack_ms = 0;
+  uint32_t fade_level = 0;
+  uint32_t fade_ms = 0;
 };
 
 // One entry of XInputdFFEffectOperation.
@@ -192,6 +200,17 @@ enum FFOperationCode : uint32_t {
 struct FFOperation {
   uint32_t id = 0;
   uint32_t op = 0;
+};
+
+// The command of XInputdFFDeviceControl. The numbers are the USB PID "device
+// control" list, which DirectInput's DISFFC_* commands stand for as well.
+enum FFDeviceCommand : uint32_t {
+  kFFDeviceActuatorsOn = 1,   // forces are felt (also the state after a reset)
+  kFFDeviceActuatorsOff = 2,  // effects go on, but no force is felt
+  kFFDeviceStopAll = 3,       // every effect stopped, still defined; ends a pause
+  kFFDeviceReset = 4,         // every effect removed (WheelFFReset)
+  kFFDevicePause = 5,         // no force until "continue"; the effects are kept
+  kFFDeviceContinue = 6,
 };
 
 // XInputdFFSetDeviceGain takes 0..kFFGainMax.

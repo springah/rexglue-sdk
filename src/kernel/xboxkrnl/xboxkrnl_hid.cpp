@@ -44,11 +44,19 @@ namespace rex::kernel::xboxkrnl {
 // flags, +44 magnitude of a constant force (0..127), +48 and +52 the two
 // coefficients of a condition effect (-127..127), +56 and +60 its two
 // saturations (0..255). An operation is two words, {effect id, 2 = start /
-// 1 = stop}. The gain runs 0..31. Device control 4 is "reset".
+// 1 = stop}. The gain runs 0..31. Device control 4 is "reset"; the other
+// commands are rex::input::FFDeviceCommand.
+//
+// More of the effect, from the library of a second title (SEGA Rally Online
+// Arcade, 2026-12): the words at +12 (always 255), +16 and +20 (a duration and a
+// delay, by their place; always 0), and for a constant force +28 / +32 the
+// envelope's attack and fade levels (0..255) and +36 / +40 their lengths (the
+// title's 0..1 times 4080, so milliseconds by the look of it; always 0). That
+// title sends one constant force and updates it at every step of a race, with a
+// signed magnitude (-127..127) and flags 0xC.
 namespace {
 
 constexpr u32 kFFEffectSize = 116;
-constexpr u32 kFFDeviceControlReset = 4;
 
 rex::input::InputSystem* FFInput() {
   auto* emulator = REX_KERNEL_STATE()->emulator();
@@ -74,6 +82,21 @@ u32 FFCompleteAsync(u32 overlapped_ptr) {
     return X_STATUS_PENDING;
   }
   return X_STATUS_SUCCESS;
+}
+
+// The fields every use of an effect has been seen to need.
+rex::input::FFEffect FFReadEffect(mapped_void guest) {
+  const auto* words = guest.as_array<uint32_t>();
+  rex::input::FFEffect effect;
+  effect.id = static_cast<uint32_t>(words[0]);
+  effect.type = static_cast<uint32_t>(words[1]);
+  effect.flags = static_cast<uint32_t>(words[2]);
+  effect.magnitude = static_cast<int32_t>(static_cast<uint32_t>(words[11]));
+  effect.positive_coefficient = static_cast<int32_t>(static_cast<uint32_t>(words[12]));
+  effect.negative_coefficient = static_cast<int32_t>(static_cast<uint32_t>(words[13]));
+  effect.positive_saturation = static_cast<uint32_t>(words[14]);
+  effect.negative_saturation = static_cast<uint32_t>(words[15]);
+  return effect;
 }
 
 void FFSayOnce(std::atomic<bool>& said, const char* name) {
@@ -110,17 +133,7 @@ u32 XInputdFFSetEffect_entry(u32 device_context, mapped_void effects, u32 count,
   if (effects.guest_address()) {
     count = std::min<u32>(count, 32);
     for (u32 i = 0; i < count; ++i) {
-      const auto* words = (effects + i * kFFEffectSize).as_array<uint32_t>();
-      rex::input::FFEffect effect;
-      effect.id = static_cast<uint32_t>(words[0]);
-      effect.type = static_cast<uint32_t>(words[1]);
-      effect.flags = static_cast<uint32_t>(words[2]);
-      effect.magnitude = static_cast<int32_t>(static_cast<uint32_t>(words[11]));
-      effect.positive_coefficient = static_cast<int32_t>(static_cast<uint32_t>(words[12]));
-      effect.negative_coefficient = static_cast<int32_t>(static_cast<uint32_t>(words[13]));
-      effect.positive_saturation = static_cast<uint32_t>(words[14]);
-      effect.negative_saturation = static_cast<uint32_t>(words[15]);
-      list.push_back(effect);
+      list.push_back(FFReadEffect(effects + i * kFFEffectSize));
     }
   }
   if (input->WheelFFSetEffects(rex::input::kWheelUserIndex, list.data(), list.size()) !=
@@ -130,11 +143,41 @@ u32 XInputdFFSetEffect_entry(u32 device_context, mapped_void effects, u32 count,
   return FFCompleteAsync(overlapped_ptr);
 }
 
-// Arguments unknown: no title was seen to call it.
-u32 XInputdFFUpdateEffect_entry() {
-  static std::atomic<bool> said{false};
-  FFSayOnce(said, "XInputdFFUpdateEffect");
-  return X_STATUS_NOT_SUPPORTED;
+// One effect, whole: the title keeps its 116 bytes and changes them before each
+// call. `changed` is a mask of what it changed (0x504 for a constant force,
+// 0x500 for the other types); it is not needed, as nothing in the structure is
+// left out. The overlapped, and the event in it, are the caller's: the event is
+// signalled here and never closed.
+u32 XInputdFFUpdateEffect_entry(u32 device_context, mapped_void effect, u32 changed,
+                                u32 overlapped_ptr) {
+  auto* input = FFInput();
+  if (!input) {
+    return X_STATUS_NOT_SUPPORTED;
+  }
+  if (effect.guest_address()) {
+    rex::input::FFEffect update = FFReadEffect(effect);
+    const auto* words = effect.as_array<uint32_t>();
+    update.duration_ms = static_cast<uint32_t>(words[4]);
+    if (update.type == rex::input::kFFEffectConstant) {
+      update.attack_level = static_cast<uint32_t>(words[7]);
+      update.fade_level = static_cast<uint32_t>(words[8]);
+      update.attack_ms = static_cast<uint32_t>(words[9]);
+      update.fade_ms = static_cast<uint32_t>(words[10]);
+    }
+    if (input->WheelFFUpdateEffect(rex::input::kWheelUserIndex, update) != X_ERROR_SUCCESS) {
+      return X_STATUS_NOT_SUPPORTED;
+    }
+    static std::atomic<bool> said{false};
+    if (!said.exchange(true)) {
+      REXLOG_WARN(
+          "XInputdFFUpdateEffect: first call: effect {}, type {}, flags {:X}, magnitude {}, "
+          "duration {}, changed {:X}",
+          update.id, update.type, update.flags, update.magnitude, update.duration_ms, changed);
+    }
+  } else if (!FFWheel()) {
+    return X_STATUS_NOT_SUPPORTED;
+  }
+  return FFCompleteAsync(overlapped_ptr);
 }
 
 u32 XInputdFFEffectOperation_entry(u32 device_context, mapped_void operations, u32 count, u32 unk,
@@ -164,8 +207,13 @@ u32 XInputdFFDeviceControl_entry(u32 device_context, u32 command, u32 overlapped
   if (!input) {
     return X_STATUS_NOT_SUPPORTED;
   }
-  if (command == kFFDeviceControlReset) {
+  if (command == rex::input::kFFDeviceReset) {
     if (input->WheelFFReset(rex::input::kWheelUserIndex) != X_ERROR_SUCCESS) {
+      return X_STATUS_NOT_SUPPORTED;
+    }
+  } else if (command >= rex::input::kFFDeviceActuatorsOn &&
+             command <= rex::input::kFFDeviceContinue) {
+    if (input->WheelFFDeviceControl(rex::input::kWheelUserIndex, command) != X_ERROR_SUCCESS) {
       return X_STATUS_NOT_SUPPORTED;
     }
   } else if (!FFWheel()) {

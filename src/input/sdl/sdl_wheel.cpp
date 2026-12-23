@@ -10,6 +10,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <string_view>
 #include <utility>
 
@@ -71,6 +72,14 @@ REXCVAR_DEFINE_BOOL(wheel_force_feedback_light_steering, true, "Input",
 REXCVAR_DEFINE_BOOL(wheel_force_feedback_flip_push, false, "Input",
                     "Wheel: turn the sideways push of a collision around (for a wheel that pushes "
                     "toward the wall instead of away from it)");
+// A property of the title, not of the wheel: a port sets it, a player has no use
+// for it (the player's setting is the one above, applied after this one).
+REXCVAR_DEFINE_BOOL(wheel_force_feedback_ignore_direction_flag, false, "Input",
+                    "Set by a game's port: which way a sideways push goes. Off = the effect's "
+                    "\"reversed\" flag turns it around, on top of the sign of its magnitude "
+                    "(+ = to the right). On = the sign alone decides, for a game that sends "
+                    "signed magnitudes and the flag on every push")
+    .debug_only();
 // Until 2026-12-14 the default push went the other way, and this setting turned
 // it around; the first real wheel to report (a Thrustmaster T300RS) needed it
 // on. The default is now what `true` gave, so the old setting is read and
@@ -411,11 +420,21 @@ void SDLWheel::Close() {
   // start again when the wheel comes back; a sideways push (a collision, over
   // in a fraction of a second) is not: it would pull the rim to one side until
   // the next collision on that side stopped it.
+  // A push the title updates all through a race is its whole steering force,
+  // started once: it stays wanted, at no force until the next update.
   for (Effect& effect : effects_) {
     if (effect.def.type == kFFEffectConstant) {
-      effect.wanted = false;
+      if (effect.streamed) {
+        effect.def.magnitude = 0;
+      } else {
+        effect.wanted = false;
+      }
     }
   }
+  // A "continue" sent while the wheel is out would be missed, and the forces
+  // stay off for good; a title that is still paused sends no force anyway.
+  ff_paused_ = false;
+  ff_actuators_on_ = true;
   axis_first_real_.clear();
   update_recover_spent_ = false;
   // The reopening's counters are this device's: the next wheel starts afresh.
@@ -1362,6 +1381,23 @@ constexpr uint32_t kForceFeatures = SDL_HAPTIC_CONSTANT | SDL_HAPTIC_SPRING | SD
                                     SDL_HAPTIC_INERTIA | SDL_HAPTIC_FRICTION;
 constexpr uint32_t kMaxFFLogLines = 3000;
 
+// How often a value the title streams (FFUpdateEffect) goes to the device. A
+// change of at least kUpdateStep of the wheel's full force goes at once, but not
+// within kUpdateMinMs of the last one (125 a second at most); a smaller one waits
+// until kUpdateSmallMs after the last one, so noise of a step or two is not worth
+// a message while a slow drift still arrives; "no force" never waits.
+constexpr uint64_t kUpdateMinMs = 8;
+constexpr uint64_t kUpdateSmallMs = 100;
+constexpr int kUpdateStep = 328;  // 1 % of 32767
+// After a refused update: at most one try a second.
+constexpr uint64_t kUpdateRefusedMs = 1000;
+
+// The log of a streamed force: a line for a change of a quarter of the wheel's
+// force (or to and from none), at most four a second, and a summary a second.
+constexpr float kStreamLogStep = 0.25f;
+constexpr uint64_t kStreamLogMs = 250;
+constexpr uint64_t kStreamSummaryMs = 1000;
+
 const char* EffectTypeName(uint32_t type) {
   switch (type) {
     case kFFEffectConstant:
@@ -1674,7 +1710,7 @@ void SDLWheel::CloseHaptic() {
 }
 
 float SDLWheel::GainFraction() const {
-  if (!REXCVAR_GET(wheel_force_feedback) || ff_held_) {
+  if (!REXCVAR_GET(wheel_force_feedback) || ff_held_ || ff_paused_ || !ff_actuators_on_) {
     return 0.0f;
   }
   const float title =
@@ -1700,12 +1736,23 @@ bool SDLWheel::Translate(const FFEffect& def, float scale, SDL_HapticEffect* out
     // of each). Which is which was settled by a real wheel in two steps: see
     // PushLevel, which makes this SDL's level.
     float rightward = std::clamp(static_cast<float>(def.magnitude) / 127.0f, -1.0f, 1.0f) * scale;
-    if (def.flags & kFFEffectFlagReversed)
+    if ((def.flags & kFFEffectFlagReversed) &&
+        !REXCVAR_GET(wheel_force_feedback_ignore_direction_flag))
       rightward = -rightward;
     effect.type = SDL_HAPTIC_CONSTANT;
     effect.constant.direction.type = SDL_HAPTIC_STEERING_AXIS;
-    effect.constant.length = SDL_HAPTIC_INFINITY;
+    effect.constant.length = def.duration_ms ? def.duration_ms : SDL_HAPTIC_INFINITY;
     effect.constant.level = PushLevel(rightward);
+    if (def.attack_ms || def.fade_ms) {
+      // SDL's envelope levels run to 32767, like a level.
+      const auto envelope = [scale](uint32_t level) {
+        return static_cast<Uint16>(Level16(static_cast<float>(level) / 255.0f * scale));
+      };
+      effect.constant.attack_length = static_cast<Uint16>(std::min(def.attack_ms, 0xFFFFu));
+      effect.constant.attack_level = envelope(def.attack_level);
+      effect.constant.fade_length = static_cast<Uint16>(std::min(def.fade_ms, 0xFFFFu));
+      effect.constant.fade_level = envelope(def.fade_level);
+    }
     if (what) {
       *what = fmt::format(
           "SDL constant force on the steering axis, level {:+} (meant to turn the rim to the "
@@ -1756,7 +1803,7 @@ bool SDLWheel::Translate(const FFEffect& def, float scale, SDL_HapticEffect* out
   }
   effect.type = static_cast<SDL_HapticEffectType>(sdl_type);
   effect.condition.direction.type = SDL_HAPTIC_STEERING_AXIS;
-  effect.condition.length = SDL_HAPTIC_INFINITY;
+  effect.condition.length = def.duration_ms ? def.duration_ms : SDL_HAPTIC_INFINITY;
   effect.condition.right_coeff[0] =
       Level16(static_cast<float>(def.positive_coefficient) / 127.0f * scale);
   effect.condition.left_coeff[0] =
@@ -1812,6 +1859,8 @@ void SDLWheel::CreateOnDevice(Effect& effect) {
   effect.update_refused = false;  // a new effect on the device: its first refusal is said
   effect.running = false;
   effect.playing = false;
+  effect.pending = false;
+  effect.sent_valid = false;
   const FFEffect& def = effect.def;
   std::string title_side;
   if (def.type == kFFEffectConstant) {
@@ -1833,6 +1882,7 @@ void SDLWheel::CreateOnDevice(Effect& effect) {
   } else if (!haptic_) {
     outcome = joystick_ ? "kept for when the wheel's force feedback is open again"
                         : "no device (dry run)";
+    MarkSent(effect, sdl_effect);
   } else if (!DeviceHasType(sdl_effect)) {
     outcome = "this wheel has no such effect: not played";
   } else {
@@ -1841,6 +1891,7 @@ void SDLWheel::CreateOnDevice(Effect& effect) {
       outcome = fmt::format("the wheel refused it ({}): not played", SDL_GetError());
     } else {
       effect.sdl_id = id;
+      MarkSent(effect, sdl_effect);
       outcome = "loaded";
     }
   }
@@ -1858,6 +1909,7 @@ SDLWheel::FFSettings SDLWheel::CurrentFFSettings() const {
   settings.centring = REXCVAR_GET(wheel_force_feedback_centring);
   settings.dead_zone = REXCVAR_GET(wheel_force_feedback_dead_zone);
   settings.light_steering = REXCVAR_GET(wheel_force_feedback_light_steering);
+  settings.ignore_flag = REXCVAR_GET(wheel_force_feedback_ignore_direction_flag);
   return settings;
 }
 
@@ -1908,7 +1960,10 @@ void SDLWheel::UpdateDeviceEffects(const char* why, bool always) {
       } else {
         effect.update_refused = false;
         update_recover_spent_ = false;
+        MarkSent(effect, sdl_effect);
       }
+    } else {
+      MarkSent(effect, sdl_effect);
     }
     if (const char* muted = MutedBy(effect.def)) {
       outcome += fmt::format("; not played while {}", muted);
@@ -2002,6 +2057,8 @@ void SDLWheel::FFTick() {
       add(fmt::format("dead zone {} %", now.dead_zone));
     if (now.light_steering != before.light_steering)
       add(fmt::format("light steering {}", now.light_steering ? "on" : "off"));
+    if (now.ignore_flag != before.ignore_flag)
+      add(fmt::format("direction flag {}", now.ignore_flag ? "ignored" : "used"));
     UpdateDeviceEffects(what.c_str(), true);
     // An effect a setting now leaves out (or no longer does) is stopped or
     // started again where the title runs it.
@@ -2030,6 +2087,13 @@ void SDLWheel::FFTick() {
   if (GainFraction() != applied_fraction_) {
     ApplyGain(true);  // the game's own gain is applied as it is sent (FFSetGain)
   }
+  // What the rate limit held back.
+  for (Effect& effect : effects_) {
+    if (effect.pending) {
+      SendUpdate(effect);
+    }
+  }
+  StreamSummary(false);
 }
 
 bool SDLWheel::FFReset() {
@@ -2047,6 +2111,10 @@ bool SDLWheel::FFReset() {
   const size_t had = effects_.size();
   effects_.clear();
   gain_ = kFFGainMax;
+  ff_paused_ = false;
+  // (DirectInput's reset leaves the actuators off. Here they are on after one:
+  // a title that sends a reset and never "actuators on" has its forces.)
+  ff_actuators_on_ = true;
   ApplyGain();
   if (FFSay(false)) {
     REXLOG_WARN(
@@ -2109,6 +2177,8 @@ bool SDLWheel::FFOperate(const FFOperation* operations, size_t count) {
     }
     if (operation.op == kFFOperationStart) {
       found->wanted = true;
+      // One with an end of its own may be over: this start is a new one.
+      found->start_again = found->def.duration_ms != 0;
     } else if (operation.op == kFFOperationStop) {
       found->wanted = false;
     } else if (FFSay(true)) {
@@ -2118,9 +2188,10 @@ bool SDLWheel::FFOperate(const FFOperation* operations, size_t count) {
   }
   std::string changes;
   for (Effect& effect : effects_) {
-    if (effect.wanted == effect.running) {
+    if (effect.wanted == effect.running && !(effect.wanted && effect.start_again)) {
       continue;
     }
+    effect.start_again = false;
     StartStop(effect, effect.wanted);
     if (!changes.empty())
       changes += ", ";
@@ -2132,6 +2203,250 @@ bool SDLWheel::FFOperate(const FFOperation* operations, size_t count) {
   }
   if (!changes.empty() && FFSay(false)) {
     REXLOG_WARN("wheel: force feedback: {}", changes);
+  }
+  return true;
+}
+
+void SDLWheel::MarkSent(Effect& effect, const SDL_HapticEffect& sdl_effect) {
+  effect.sent = sdl_effect;
+  effect.sent_valid = true;
+  effect.sent_ms = SDL_GetTicks();
+  effect.pending = false;
+}
+
+// A title that makes its whole steering force out of one constant force sends
+// its new size here at every step of a race. No text is made and nothing is
+// allocated on this path unless a log line is due.
+bool SDLWheel::FFUpdateEffect(const FFEffect& def) {
+  if (!has_force_feedback()) {
+    return false;
+  }
+  const auto found = std::find_if(effects_.begin(), effects_.end(),
+                                  [&def](const Effect& effect) { return effect.def.id == def.id; });
+  if (found == effects_.end()) {
+    if (!update_unknown_said_) {
+      update_unknown_said_ = true;
+      REXLOG_WARN(
+          "wheel: force feedback: an update for effect {}, which was never defined (or went with a "
+          "reset): nothing done (said once)",
+          def.id);
+    }
+    return true;
+  }
+  if (found->def.type != def.type) {
+    return FFSetEffects(&def, 1);  // another kind of effect cannot be made of it in place
+  }
+  found->def = def;
+  found->streamed = true;
+  if (stream_.updates == 0) {
+    stream_.since_ms = SDL_GetTicks();
+    stream_.low = stream_.high = def.magnitude;
+    stream_.left = stream_.right = 0.0f;
+  }
+  ++stream_.updates;
+  stream_.low = std::min(stream_.low, def.magnitude);
+  stream_.high = std::max(stream_.high, def.magnitude);
+  SendUpdate(*found);
+  StreamSay(*found);
+  StreamSummary(false);
+  return true;
+}
+
+void SDLWheel::SendUpdate(Effect& effect) {
+  effect.pending = false;
+  if (haptic_ && effect.sdl_id < 0) {
+    return;  // not on this wheel
+  }
+  SDL_HapticEffect sdl_effect;
+  if (!Translate(effect.def, EffectScale(), &sdl_effect, nullptr)) {
+    return;
+  }
+  const uint64_t now = SDL_GetTicks();
+  if (effect.sent_valid) {
+    if (std::memcmp(&sdl_effect, &effect.sent, sizeof(sdl_effect)) == 0) {
+      return;
+    }
+    const uint64_t since = now - effect.sent_ms;
+    bool due = since >= kUpdateMinMs;
+    if (sdl_effect.type == SDL_HAPTIC_CONSTANT) {
+      const int level = sdl_effect.constant.level;
+      if (level == 0 && effect.sent.constant.level != 0) {
+        due = true;
+      } else if (std::abs(level - effect.sent.constant.level) < kUpdateStep) {
+        due = since >= kUpdateSmallMs;
+      }
+    }
+    if (effect.update_refused && now - effect.refused_ms < kUpdateRefusedMs) {
+      due = false;
+    }
+    if (!due) {
+      effect.pending = true;
+      return;
+    }
+  }
+  if (haptic_ && !SDL_UpdateHapticEffect(haptic_, effect.sdl_id, &sdl_effect)) {
+    // As in UpdateDeviceEffects: one reopening, in case another program took
+    // the wheel, until an update goes through again.
+    const std::string error = SDL_GetError();
+    if (!update_recover_spent_) {
+      update_recover_spent_ = true;
+      if (RecoverHaptic("updating the game's steering force")) {
+        RecoverResult(effect.sdl_id >= 0);
+        return;
+      }
+      if (!haptic_) {
+        return;
+      }
+    }
+    if (!effect.update_refused && FFSay(true)) {
+      REXLOG_WARN("wheel: force feedback effect {} could not be updated ({}); tried once a second",
+                  effect.def.id, error);
+    }
+    effect.update_refused = true;
+    effect.refused_ms = now;
+    effect.pending = true;
+    return;
+  }
+  if (haptic_) {
+    effect.update_refused = false;
+    update_recover_spent_ = false;
+  }
+  MarkSent(effect, sdl_effect);
+  ++stream_.sent;
+}
+
+bool SDLWheel::StreamLogOn() const {
+  return (REXCVAR_GET(wheel_log) || joystick_ == nullptr) && stream_.lines < kMaxFFLogLines;
+}
+
+// The streamed force has a line budget of its own: a long race must not use up
+// the one the other force-feedback lines share.
+void SDLWheel::StreamLine(const std::string& line) {
+  if (++stream_.lines == kMaxFFLogLines) {
+    REXLOG_WARN("wheel: force feedback: {} lines about the updated force, saying no more",
+                kMaxFFLogLines);
+    return;
+  }
+  REXLOG_WARN("wheel: force feedback: {}", line);
+}
+
+void SDLWheel::StreamSay(const Effect& effect) {
+  if (!StreamLogOn() || effect.def.type != kFFEffectConstant) {
+    return;
+  }
+  SDL_HapticEffect sdl_effect;
+  if (!Translate(effect.def, EffectScale(), &sdl_effect, nullptr)) {
+    return;
+  }
+  // As meant for the rim: without the player's flip, which corrects the wheel.
+  float push = -static_cast<float>(sdl_effect.constant.level) / 32767.0f;
+  if (REXCVAR_GET(wheel_force_feedback_flip_push)) {
+    push = -push;
+  }
+  push += 0.0f;  // a -0 becomes 0
+  stream_.now = push;
+  stream_.right = std::max(stream_.right, push);
+  stream_.left = std::max(stream_.left, -push);
+  const uint64_t now = SDL_GetTicks();
+  const bool step = !stream_.said_any || std::fabs(push - stream_.said) >= kStreamLogStep ||
+                    (push == 0.0f) != (stream_.said == 0.0f);
+  if (!step || (stream_.said_any && now - stream_.said_ms < kStreamLogMs)) {
+    return;
+  }
+  stream_.said_any = true;
+  stream_.said = push;
+  stream_.said_ms = now;
+  StreamLine(fmt::format("effect {} updated: magnitude {:+}, flags {:X} -> {}{}", effect.def.id,
+                         effect.def.magnitude, effect.def.flags,
+                         push == 0.0f
+                             ? std::string("no force")
+                             : fmt::format("the rim to the {} at {:.0f} % (level {:+})",
+                                           push > 0.0f ? "right" : "left", std::fabs(push) * 100.0f,
+                                           sdl_effect.constant.level),
+                         effect.wanted ? "" : ", but the effect is not started"));
+}
+
+void SDLWheel::StreamSummary(bool flush) {
+  if (stream_.updates == 0) {
+    return;
+  }
+  const uint64_t elapsed = SDL_GetTicks() - stream_.since_ms;
+  if (!flush && elapsed < kStreamSummaryMs) {
+    return;
+  }
+  if (StreamLogOn()) {
+    StreamLine(fmt::format(
+        "{} updates in {:.1f} s, {} {}, magnitude {:+} to {:+}; strongest left {:.0f} %, right "
+        "{:.0f} %; now {:+.0f} % (+ = right)",
+        stream_.updates, static_cast<float>(elapsed) / 1000.0f, stream_.sent,
+        haptic_ ? "sent to the wheel" : "would be sent", stream_.low, stream_.high,
+        stream_.left * 100.0f, stream_.right * 100.0f, stream_.now * 100.0f));
+  }
+  stream_.updates = 0;
+  stream_.sent = 0;
+}
+
+// The pause and the actuator switch work like FFHold: the effects stay made,
+// started and up to date, only their force goes to nothing in place. A device
+// is not told to pause itself: not every driver can, and a force test from the
+// settings screen has to work while the title is paused.
+bool SDLWheel::FFDeviceControl(uint32_t command) {
+  if (!has_force_feedback()) {
+    return false;
+  }
+  const char* what = nullptr;
+  bool paused = ff_paused_;
+  bool actuators_on = ff_actuators_on_;
+  switch (command) {
+    case kFFDeviceActuatorsOn:
+      what = "actuators on";
+      actuators_on = true;
+      break;
+    case kFFDeviceActuatorsOff:
+      what = "actuators off: no force until they are on again";
+      actuators_on = false;
+      break;
+    case kFFDeviceStopAll:
+      what = "every effect stopped";
+      paused = false;
+      break;
+    case kFFDevicePause:
+      what = "paused: no force until the game continues";
+      paused = true;
+      break;
+    case kFFDeviceContinue:
+      what = "continued";
+      paused = false;
+      break;
+    default:
+      return true;
+  }
+  StreamSummary(true);
+  if (FFSay(false)) {
+    REXLOG_WARN(
+        "wheel: force feedback: device command {} ({}){}", command, what,
+        paused == ff_paused_ && actuators_on == ff_actuators_on_ && command != kFFDeviceStopAll
+            ? ", as it was"
+            : "");
+  }
+  if (command == kFFDeviceStopAll) {
+    // Before a pause ends, so none of them is felt for a moment.
+    for (Effect& effect : effects_) {
+      effect.wanted = false;
+      effect.start_again = false;
+      if (effect.running) {
+        StartStop(effect, false);
+      }
+    }
+  }
+  ff_paused_ = paused;
+  ff_actuators_on_ = actuators_on;
+  const float fraction = GainFraction();
+  if (fraction != applied_fraction_) {
+    applied_fraction_ = fraction;
+    if (!effects_.empty()) {
+      UpdateDeviceEffects(what, false);
+    }
   }
   return true;
 }

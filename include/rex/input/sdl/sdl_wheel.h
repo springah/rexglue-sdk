@@ -67,6 +67,14 @@ class SDLWheel {
   bool FFReset();
   bool FFSetEffects(const FFEffect* effects, size_t count);
   bool FFOperate(const FFOperation* operations, size_t count);
+  // A new value for an effect the title defined, changed in place: never
+  // stopped, removed or made again, so it can come at every step of a race.
+  // What reaches the device is limited (SendUpdate); the last value is always
+  // kept, and is what a pause, a changed setting or a reopening comes back to.
+  bool FFUpdateEffect(const FFEffect& def);
+  // FFDeviceCommand, all but the reset (that is FFReset). False without force
+  // feedback; a command that is not one of them does nothing.
+  bool FFDeviceControl(uint32_t command);
   bool FFSetGain(uint32_t gain);
   // The title held still by the app: every effect is updated in place to no
   // force (as at a gain of 0), and back to the title's gain and the player's
@@ -211,6 +219,14 @@ class SDLWheel {
     bool running = false;         // what the device was last told, as the title's word
     bool playing = false;         // running and not left out by a setting: playing on the device
     bool update_refused = false;  // the last update in place was refused (said once)
+    // The title updates it in place (FFUpdateEffect).
+    bool streamed = false;
+    bool start_again = false;  // a start came for an effect with an end of its own
+    bool pending = false;      // the title's last value has not been sent yet
+    bool sent_valid = false;   // `sent` is what the device (or the dry run) has
+    SDL_HapticEffect sent = {};
+    uint64_t sent_ms = 0;
+    uint64_t refused_ms = 0;  // when an update was last refused
   };
   // The settings besides the strength that go into the effects (or leave one
   // out); a change updates them in place.
@@ -219,6 +235,7 @@ class SDLWheel {
     int centring = 100;
     int dead_zone = 0;
     bool light_steering = true;
+    bool ignore_flag = false;
     bool operator==(const FFSettings&) const = default;
   };
   FFSettings CurrentFFSettings() const;
@@ -261,6 +278,17 @@ class SDLWheel {
   // `why`: for the log line of each effect; `always`: that line in any log.
   void UpdateDeviceEffects(const char* why, bool always);
   void StartStop(Effect& effect, bool run);
+  // The title's present value of a streamed effect, to the device if the rate
+  // limit allows it now (else it stays pending for the next update or tick).
+  void SendUpdate(Effect& effect);
+  // `sdl_effect` is what the device has now.
+  static void MarkSent(Effect& effect, const SDL_HapticEffect& sdl_effect);
+  // The log of a streamed force: a line when it changed by a step, and one
+  // summary a second (wheel_log or the dry run only).
+  void StreamSay(const Effect& effect);
+  void StreamSummary(bool flush);
+  void StreamLine(const std::string& line);
+  bool StreamLogOn() const;
   // The player's settings may change while the game runs (the overlay).
   void FFTick();
   // May a force-feedback line be logged? `always` = worth a line in any log
@@ -276,10 +304,29 @@ class SDLWheel {
   int device_gain_percent_ = -1;    // last SDL_SetHapticGain, -1 = none yet
   float applied_fraction_ = -1.0f;  // GainFraction() when gain was last applied
   bool ff_held_ = false;            // FFHold: no force while the title is held
+  bool ff_paused_ = false;          // the title's own pause (kFFDevicePause)
+  bool ff_actuators_on_ = true;     // the title's kFFDeviceActuatorsOn / Off
+  bool update_unknown_said_ = false;
   FFSettings applied_settings_;     // the settings when the effects were last built
   uint32_t ff_log_lines_ = 0;
   std::string haptic_why_not_;  // a wheel without force feedback: why, for a settings screen
   bool retired_reverse_said_ = false;
+
+  // What the title's updates came to since the last summary line. Levels are
+  // SDL's, + = to the left (PushLevel).
+  struct Stream {
+    uint32_t updates = 0;
+    uint32_t sent = 0;
+    uint64_t since_ms = 0;
+    int low = 0, high = 0;            // the title's magnitudes
+    float left = 0.0f, right = 0.0f;  // strongest push each way, 0..1 of the wheel's force
+    float now = 0.0f;                 // + = to the right
+    float said = 0.0f;                // `now` of the last line
+    bool said_any = false;
+    uint64_t said_ms = 0;
+    uint32_t lines = 0;
+  };
+  Stream stream_;
 
   // The force-feedback test a settings screen started (FFTest).
   struct Test {
