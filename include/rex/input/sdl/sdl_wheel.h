@@ -47,6 +47,9 @@ class SDLWheel {
   void Close();
   // Close, and let go of SDL's haptic subsystem (before the driver quits SDL).
   void Shutdown();
+  // Every force off and the force feedback closed, for good: the process is
+  // about to end. The wheel can still be read.
+  void FFClose();
 
   // Wheel mode is on and there is a wheel: a device, or the dry run.
   bool present() const;

@@ -615,6 +615,7 @@ void ReXApp::LaunchModule() {
         // holding a host lock (seen: the Windows loader lock) makes subsystem
         // teardown hang in the first thread join (audio driver close).
         // Hard-exit as the window-close path does; the OS reclaims the rest.
+        StopForcesForExit();
         REXLOG_INFO("Title exited; hard-exiting process.");
         rex::FlushLogging();
         std::_Exit(0);
@@ -651,10 +652,21 @@ void ReXApp::OnKeyDown(ui::KeyEvent& e) {
   }
 }
 
+// A steering wheel may go on pushing after a process that did not say stop.
+void ReXApp::StopForcesForExit() {
+  if (runtime_ && runtime_->input_system()) {
+    static_cast<rex::input::InputSystem*>(runtime_->input_system())->StopForcesForExit();
+  }
+}
+
 void ReXApp::OnClosing(ui::UIEvent& e) {
   (void)e;
   REXLOG_INFO("Window closing, shutting down...");
   shutting_down_.store(true, std::memory_order_release);
+  // The input driver's own OnClosing, which would do this, comes after this one
+  // and so never runs. Before the title's threads are ended: one of them may
+  // hold the driver's lock.
+  StopForcesForExit();
   if (runtime_ && runtime_->kernel_state()) {
     runtime_->kernel_state()->TerminateTitle();
   }

@@ -401,6 +401,12 @@ void InputSystem::WheelFFHold(uint32_t user_index, bool held) {
   }
 }
 
+void InputSystem::StopForcesForExit() {
+  for (auto& driver : drivers_) {
+    driver->StopForcesForExit();
+  }
+}
+
 bool InputSystem::GetWheelSetupInfo(uint32_t user_index, WheelSetupInfo* out) {
   for (auto& driver : drivers_) {
     if (driver->GetWheelSetupInfo(user_index, out)) {

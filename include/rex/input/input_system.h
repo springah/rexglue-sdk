@@ -85,6 +85,9 @@ class InputSystem : public system::IInputSystem {
   X_RESULT WheelFFSetGain(uint32_t user_index, uint32_t gain);
   // No wheel force while the app holds the title still (InputDriver::WheelFFHold).
   void WheelFFHold(uint32_t user_index, bool held);
+  // Before a hard exit (InputDriver::StopForcesForExit). ReXApp calls it on its
+  // own exits; an app that calls std::_Exit itself should too.
+  void StopForcesForExit();
 
   // Setting the wheel up from a settings screen (InputDriver::GetWheelSetupInfo
   // and the WheelCapture* calls): the first driver that holds a wheel answers.

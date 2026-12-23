@@ -466,6 +466,11 @@ void SDLWheel::Close() {
   num_axes_ = num_buttons_ = num_hats_ = 0;
 }
 
+void SDLWheel::FFClose() {
+  CloseHaptic();
+  haptic_lost_ = false;  // not opened again
+}
+
 void SDLWheel::Shutdown() {
   Close();
   if (haptic_subsystem_) {

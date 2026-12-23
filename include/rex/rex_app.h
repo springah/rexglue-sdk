@@ -268,6 +268,8 @@ class ReXApp : public ui::WindowedApp, public ui::WindowListener, public ui::Win
   // Ends the process after a launch that failed once the runtime existed. See
   // the definition for why this does not go through the normal teardown.
   [[noreturn]] void ExitAfterFailedLaunch();
+  // Before the exits that skip the teardown while a title has run.
+  void StopForcesForExit();
 
   // Host side of XamShowAchievementsUI: opens the achievements list in
   // system-UI mode. Called on a guest thread; see

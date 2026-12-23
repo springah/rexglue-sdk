@@ -58,6 +58,7 @@ class SDLInputDriver final : public InputDriver, public rex::ui::WindowListener 
   X_RESULT WheelFFSetRumble(uint32_t user_index, uint16_t left, uint16_t right) override;
   X_RESULT WheelFFSetGain(uint32_t user_index, uint32_t gain) override;
   void WheelFFHold(uint32_t user_index, bool held) override;
+  void StopForcesForExit() override;
 
   bool GetWheelSetupInfo(uint32_t user_index, WheelSetupInfo* out) override;
   bool WheelCaptureStart(uint32_t user_index, WheelCaptureKind kind) override;

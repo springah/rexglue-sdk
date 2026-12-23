@@ -12,6 +12,7 @@
 #include <array>
 #include <chrono>
 #include <filesystem>
+#include <memory>
 
 #include <rex/assert.h>
 #include <rex/chrono/clock.h>
@@ -323,6 +324,41 @@ X_RESULT SDLInputDriver::WheelFFSetRumble(uint32_t user_index, uint16_t left, ui
   }
   auto guard = DrainAndLock();
   return wheel_.FFSetRumble(left, right) ? X_ERROR_SUCCESS : X_ERROR_DEVICE_NOT_CONNECTED;
+}
+
+void SDLInputDriver::StopForcesForExit() {
+  if (!WheelReachable(kWheelUserIndex)) {
+    return;
+  }
+  if (std::unique_lock<std::mutex> guard(controllers_mutex_, std::try_to_lock);
+      guard.owns_lock() && !wheel_.has_device()) {
+    return;
+  }
+  // On a thread of its own, and not waited for without end: a title thread may
+  // have been ended while it held the lock, and a driver may take its time.
+  struct Done {
+    std::mutex mutex;
+    std::condition_variable wake;
+    bool done = false;
+  };
+  const auto done = std::make_shared<Done>();
+  std::thread([this, done]() {
+    for (int i = 0; i < 40; ++i) {
+      if (std::unique_lock<std::mutex> guard(controllers_mutex_, std::try_to_lock);
+          guard.owns_lock()) {
+        wheel_.FFClose();
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    std::lock_guard<std::mutex> lock(done->mutex);
+    done->done = true;
+    done->wake.notify_all();
+  }).detach();
+  std::unique_lock<std::mutex> lock(done->mutex);
+  if (!done->wake.wait_for(lock, std::chrono::milliseconds(500), [&] { return done->done; })) {
+    REXLOG_WARN("wheel: the force feedback could not be closed in time before the exit");
+  }
 }
 
 X_RESULT SDLInputDriver::WheelFFSetGain(uint32_t user_index, uint32_t gain) {
