@@ -2256,6 +2256,8 @@ bool SDLWheel::FFSetEffects(const FFEffect* effects, size_t count) {
     }
     const bool wanted = found->wanted;
     found->def = def;
+    found->streamed = found->streamed && def.type == kFFEffectConstant;
+    found->pending = false;
     CreateOnDevice(*found);
     if (wanted) {
       StartStop(*found, true);
@@ -2345,7 +2347,17 @@ bool SDLWheel::FFUpdateEffect(const FFEffect& def) {
     return true;
   }
   if (found->def.type != def.type) {
-    return FFSetEffects(&def, 1);  // another kind of effect cannot be made of it in place
+    // Another kind of effect cannot be made of it in place. A push made this way
+    // begins like any updated one, with no force.
+    found->streamed = def.type == kFFEffectConstant;
+    return FFSetEffects(&def, 1);
+  }
+  if (def.type != kFFEffectConstant) {
+    // A spring or the like holds by itself: its new values are for good, and
+    // there need not be another update.
+    found->def = def;
+    SendUpdate(*found, true);
+    return true;
   }
   const uint64_t now = SDL_GetTicks();
   if (!found->streamed || found->waiting || now - found->update_ms > kWatchMs) {
@@ -2357,6 +2369,7 @@ bool SDLWheel::FFUpdateEffect(const FFEffect& def) {
   found->update_ms = now;
   if (stream_.updates == 0) {
     stream_.since_ms = now;
+    stream_.sent = 0;
     stream_.low = stream_.high = def.magnitude;
     stream_.left = stream_.right = 0.0f;
   }
@@ -2370,6 +2383,7 @@ bool SDLWheel::FFUpdateEffect(const FFEffect& def) {
 }
 
 void SDLWheel::SendUpdate(Effect& effect, bool may_reopen) {
+  effect.pending = false;
   if (haptic_) {
     if (!effect.halted && effect.sdl_id >= 0 && effect.streamed && effect.wanted &&
         !effect.playing && effect.running && MutedBy(effect.def) == nullptr) {
@@ -2403,6 +2417,7 @@ void SDLWheel::SendUpdate(Effect& effect, bool may_reopen) {
       }
     }
     if (!due) {
+      effect.pending = true;
       return;
     }
   }
@@ -2513,7 +2528,7 @@ bool SDLWheel::FFWatch() {
   bool active = false;
   const uint64_t now = SDL_GetTicks();
   for (Effect& effect : effects_) {
-    if (!effect.streamed && !effect.halted) {
+    if (!effect.streamed && !effect.halted && !effect.pending) {
       continue;
     }
     if (effect.streamed && !effect.waiting && now - effect.update_ms >= kWatchMs + kFadeOutMs) {
@@ -2527,7 +2542,7 @@ bool SDLWheel::FFWatch() {
     }
     // Fading, or held back by the rate limit.
     SendUpdate(effect, false);
-    active = active || (effect.streamed && !effect.waiting);
+    active = active || effect.pending || (effect.streamed && !effect.waiting);
   }
   SyncRumble();
   StreamSummary(false);

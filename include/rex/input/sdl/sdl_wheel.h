@@ -72,10 +72,11 @@ class SDLWheel {
   bool FFOperate(const FFOperation* operations, size_t count);
   // A new value for an effect the title defined, changed in place: never
   // stopped, removed or made again, so it can come at every step of a race.
-  // What reaches the device is limited (SendUpdate). Such an effect has a force
-  // only while updates keep coming: it goes to none when they stop (FFWatch),
-  // when an update is refused, and through a pause, a hold, a new start, a
-  // replug or a reopening; the next update then brings it back, fading in.
+  // What reaches the device is limited (SendUpdate). A constant force updated
+  // like this has effect only while updates keep coming: it goes to none when
+  // they stop (FFWatch), when an update is refused, and through a pause, a hold,
+  // a new start, a replug or a reopening; the next update then brings it back,
+  // fading in. A spring or the like keeps its last values without more updates.
   bool FFUpdateEffect(const FFEffect& def);
   // Takes the force off effects whose updates have stopped, and tries again what
   // the device refused. Called at every look at the wheel and, so that a title
@@ -233,9 +234,12 @@ class SDLWheel {
     bool running = false;         // what the device was last told, as the title's word
     bool playing = false;         // running and not left out by a setting: playing on the device
     bool update_refused = false;  // the last update in place was refused (said once)
-    // The title updates it in place (FFUpdateEffect).
+    // A constant force the title updates in place (FFUpdateEffect): its size is
+    // only right for the moment, so it lasts only while updates come. Never set
+    // for a spring or the like, which holds by itself.
     bool streamed = false;
     bool start_again = false;  // a start came for an effect with an end of its own
+    bool pending = false;      // the rate limit held a new value back
     bool waiting = false;      // streamed: no force until the title's next update
     uint64_t started_ms = 0;   // when the device was last told to play it
     uint64_t update_ms = 0;    // the title's last update

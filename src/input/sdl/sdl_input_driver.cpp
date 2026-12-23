@@ -53,7 +53,11 @@ SDLInputDriver::SDLInputDriver(rex::ui::Window* window, size_t window_z_order)
       keystroke_states_() {}
 
 SDLInputDriver::~SDLInputDriver() {
-  StopWheelWatch();
+  // Only if there is a thread: a title thread that was ended while it held the
+  // lock must not stop a wheel-less player's teardown.
+  if (wheel_watch_thread_.joinable()) {
+    StopWheelWatch();
+  }
 }
 
 X_STATUS SDLInputDriver::Setup() {
