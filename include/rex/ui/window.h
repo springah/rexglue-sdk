@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 
@@ -169,6 +170,9 @@ class Window {
     return phase_ >= Phase::kOpening && phase_ <= Phase::kClosing;
   }
 
+  // These four are safe from any thread, and from inside a listener. Removing
+  // from another thread than the UI one does not wait for a call into that
+  // listener which is under way: the listener has to outlive it.
   void AddListener(WindowListener* listener);
   void RemoveListener(WindowListener* listener);
   void AddInputListener(WindowInputListener* listener, size_t z_order);
@@ -656,6 +660,8 @@ class Window {
   bool CanSendEventsToListeners() const {
     return phase_ >= Phase::kOpen && phase_ <= Phase::kOpenBeforeClosing;
   }
+  // With listeners_mutex_ held.
+  void EraseInputListener(std::multimap<size_t, WindowInputListener*>::const_iterator it);
   // The listeners may delete the Window - check the destruction receiver after
   // calling and stop doing anything accessing *this if that happens.
   void SendEventToListeners(std::function<void(WindowListener*)> fn,
@@ -678,6 +684,10 @@ class Window {
   Phase phase_ = Phase::kClosedOpenable;
   WindowDestructionReceiver* innermost_destruction_receiver_ = nullptr;
 
+  // Guards the two lists of listeners and the stacks of iteration contexts below
+  // (events are sent on the UI thread, but listeners come and go on others too).
+  // Never held while a listener is called, and nothing else is locked under it.
+  std::mutex listeners_mutex_;
   // All currently-attached listeners that get event notifications.
   std::vector<WindowListener*> listeners_;
   // Ordered by the Z order, and then by the time of addition (but executed in

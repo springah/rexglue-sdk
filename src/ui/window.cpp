@@ -94,6 +94,7 @@ Window::~Window() {
 
 void Window::AddListener(WindowListener* listener) {
   assert_not_null(listener);
+  std::lock_guard<std::mutex> lock(listeners_mutex_);
   // Check if already added.
   if (std::find(listeners_.cbegin(), listeners_.cend(), listener) != listeners_.cend()) {
     return;
@@ -103,6 +104,7 @@ void Window::AddListener(WindowListener* listener) {
 
 void Window::RemoveListener(WindowListener* listener) {
   assert_not_null(listener);
+  std::lock_guard<std::mutex> lock(listeners_mutex_);
   auto it = std::find(listeners_.cbegin(), listeners_.cend(), listener);
   if (it == listeners_.cend()) {
     return;
@@ -123,6 +125,7 @@ void Window::RemoveListener(WindowListener* listener) {
 
 void Window::AddInputListener(WindowInputListener* listener, size_t z_order) {
   assert_not_null(listener);
+  std::lock_guard<std::mutex> lock(listeners_mutex_);
   // Check if already added.
   for (auto it_existing = input_listeners_.rbegin(); it_existing != input_listeners_.rend();
        ++it_existing) {
@@ -132,16 +135,7 @@ void Window::AddInputListener(WindowInputListener* listener, size_t z_order) {
     if (it_existing->first == z_order) {
       return;
     }
-    // If removing the listener that is the next in a current listener loop,
-    // skip it (in a multimap, only one element iterator is invalidated).
-    InputListenerIterationContext* iteration_context = innermost_input_listener_iteration_context_;
-    while (iteration_context) {
-      if (iteration_context->next_iterator == it_existing) {
-        ++iteration_context->next_iterator;
-      }
-      iteration_context = iteration_context->outer_context;
-    }
-    input_listeners_.erase(std::prev(it_existing.base()));
+    EraseInputListener(std::prev(it_existing.base()));
     // FIXME(Triang3l): Changing the Z order of an existing listener while
     // already executing the listeners may cause listeners to be called twice if
     // the Z order is lowered from one that has already been processed to one
@@ -151,6 +145,7 @@ void Window::AddInputListener(WindowInputListener* listener, size_t z_order) {
     // indices will result in the skipping being cancelled in the outer loop if
     // an inner one is done, a "greater than" comparison will cause the inner
     // loop to effectively terminate all outer ones).
+    break;
   }
   auto it_new = std::prev(std::make_reverse_iterator(input_listeners_.emplace(z_order, listener)));
   // If adding to layers in between the currently being processed ones (from
@@ -166,6 +161,11 @@ void Window::AddInputListener(WindowInputListener* listener, size_t z_order) {
           (iteration_context->next_iterator == input_listeners_.crend() ||
            z_order >= iteration_context->next_iterator->first)) {
         iteration_context->next_iterator = it_new;
+      } else if (z_order >= iteration_context->current_z_order &&
+                 iteration_context->next_iterator == it_new) {
+        // Landed right after the element the reverse iterator refers to, where
+        // the listener being called was before it removed itself.
+        ++iteration_context->next_iterator;
       }
       iteration_context = iteration_context->outer_context;
     }
@@ -174,23 +174,32 @@ void Window::AddInputListener(WindowInputListener* listener, size_t z_order) {
 
 void Window::RemoveInputListener(WindowInputListener* listener) {
   assert_not_null(listener);
+  std::lock_guard<std::mutex> lock(listeners_mutex_);
   for (auto it_existing = input_listeners_.rbegin(); it_existing != input_listeners_.rend();
        ++it_existing) {
     if (it_existing->second != listener) {
       continue;
     }
-    // If removing the listener that is the next in a current listener loop,
-    // skip it (in a multimap, only one element iterator is invalidated).
-    InputListenerIterationContext* iteration_context = innermost_input_listener_iteration_context_;
-    while (iteration_context) {
-      if (iteration_context->next_iterator == it_existing) {
-        ++iteration_context->next_iterator;
-      }
-      iteration_context = iteration_context->outer_context;
-    }
-    input_listeners_.erase(std::prev(it_existing.base()));
+    EraseInputListener(std::prev(it_existing.base()));
     return;
   }
+}
+
+void Window::EraseInputListener(std::multimap<size_t, WindowInputListener*>::const_iterator it) {
+  // A listener loop's next_iterator is a reverse one, which refers to the
+  // element after (above) the one it stands for. So it has to be moved both if
+  // the listener removed is the next in the loop, which is then skipped, and if
+  // it is the one above it: usually the one being called right now.
+  const auto above = std::next(it);
+  for (InputListenerIterationContext* iteration_context =
+           innermost_input_listener_iteration_context_;
+       iteration_context; iteration_context = iteration_context->outer_context) {
+    const auto base = iteration_context->next_iterator.base();
+    if (base == it || base == above) {
+      iteration_context->next_iterator = std::make_reverse_iterator(above);
+    }
+  }
+  input_listeners_.erase(it);
 }
 
 bool Window::Open() {
@@ -559,7 +568,11 @@ bool Window::SendCloseRequestToListeners(WindowDestructionReceiver& destruction_
   UIEvent e(this);
   // Snapshot: listeners may add/remove listeners or destroy the window from
   // within the callback, and a veto must stop iteration immediately.
-  std::vector<WindowListener*> listeners(listeners_);
+  std::vector<WindowListener*> listeners;
+  {
+    std::lock_guard<std::mutex> lock(listeners_mutex_);
+    listeners = listeners_;
+  }
   for (WindowListener* listener : listeners) {
     bool proceed = listener->OnCloseRequested(e);
     if (destruction_receiver.IsWindowDestroyed()) {
@@ -707,6 +720,7 @@ void Window::SendEventToListeners(std::function<void(WindowListener*)> fn,
   if (!CanSendEventsToListeners()) {
     return;
   }
+  std::unique_lock<std::mutex> lock(listeners_mutex_);
   ListenerIterationContext iteration_context(innermost_listener_iteration_context_);
   innermost_listener_iteration_context_ = &iteration_context;
   while (iteration_context.next_index < listeners_.size()) {
@@ -714,13 +728,16 @@ void Window::SendEventToListeners(std::function<void(WindowListener*)> fn,
     // listener if the list of the listeners is modified by it - don't assume
     // that after the call iteration_context.next_index will be the same as
     // iteration_context.next_index + 1 before it.
-    fn(listeners_[iteration_context.next_index++]);
+    WindowListener* listener = listeners_[iteration_context.next_index++];
+    lock.unlock();
+    fn(listener);
     if (destruction_receiver.IsWindowDestroyed()) {
       // The window was destroyed by the listener, can't access anything in
       // *this anymore, including innermost_listener_iteration_context_ which
-      // has to be left in an indeterminate state.
+      // has to be left in an indeterminate state (and the mutex).
       return;
     }
+    lock.lock();
     if (!CanSendEventsToListeners()) {
       // The listener has put the window in a state in which the window can't
       // send events anymore.
@@ -740,6 +757,7 @@ void Window::PropagateEventThroughInputListeners(std::function<bool(WindowInputL
   if (!CanSendEventsToListeners()) {
     return;
   }
+  std::unique_lock<std::mutex> lock(listeners_mutex_);
   InputListenerIterationContext iteration_context(innermost_input_listener_iteration_context_,
                                                   input_listeners_.crbegin());
   innermost_input_listener_iteration_context_ = &iteration_context;
@@ -750,13 +768,16 @@ void Window::PropagateEventThroughInputListeners(std::function<bool(WindowInputL
     // assume that after the call iteration_context.next_iterator will be the
     // same as std::next(iteration_context.next_iterator) before it.
     iteration_context.current_z_order = iteration_context.next_iterator->first;
-    bool event_handled = fn((iteration_context.next_iterator++)->second);
+    WindowInputListener* listener = (iteration_context.next_iterator++)->second;
+    lock.unlock();
+    bool event_handled = fn(listener);
     if (destruction_receiver.IsWindowDestroyed()) {
       // The window was destroyed by the listener, can't access anything in
       // *this anymore, including innermost_listener_iteration_context_ which
-      // has to be left in an indeterminate state.
+      // has to be left in an indeterminate state (and the mutex).
       return;
     }
+    lock.lock();
     if (event_handled) {
       break;
     }

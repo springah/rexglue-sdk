@@ -362,8 +362,7 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
         if (imgui_drawer_->HasNavigationDialog()) {
           return false;
         }
-        const auto& io = imgui_drawer_->GetIO();
-        return !io.WantCaptureMouse && !io.WantCaptureKeyboard;
+        return !imgui_drawer_->WantsInput();
       });
       // A dialog navigated with the gamepad alone (the settings overlay) takes the gamepads and
       // leaves the keyboard to the title.

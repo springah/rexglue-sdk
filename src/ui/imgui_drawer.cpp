@@ -15,6 +15,7 @@
 #include <cstring>
 #include <filesystem>
 #include <map>
+#include <utility>
 
 #include <rex/assert.h>
 #include <rex/chrono/clock.h>
@@ -50,13 +51,10 @@ ImGuiDrawer::~ImGuiDrawer() {
   }
   ReleaseGamepadNavigation();
   SetPresenter(nullptr);
-  if (!dialogs_.empty()) {
+  if (attached_) {
     window_->RemoveInputListener(this);
-    if (internal_state_) {
-      ImGui::SetCurrentContext(internal_state_);
-      if (touch_pointer_id_ == TouchEvent::kPointerIDNone && ImGui::IsAnyMouseDown()) {
-        window_->ReleaseMouse();
-      }
+    if (mouse_buttons_down_) {
+      window_->ReleaseMouse();
     }
   }
   if (internal_state_) {
@@ -67,47 +65,66 @@ ImGuiDrawer::~ImGuiDrawer() {
 
 void ImGuiDrawer::AddDialog(ImGuiDialog* dialog) {
   assert_not_null(dialog);
-  // Check if already added.
-  if (std::find(dialogs_.cbegin(), dialogs_.cend(), dialog) != dialogs_.cend()) {
-    return;
-  }
-  if (dialogs_.empty() && !IsDrawingDialogs()) {
-    // First dialog added. !IsDrawingDialogs() is also checked because in a
-    // situation of removing the only dialog, then adding a dialog, from within
-    // a dialog's Draw function, re-registering the ImGuiDrawer may result in
-    // ImGui being drawn multiple times in the current frame.
-    window_->AddInputListener(this, z_order_);
-    if (presenter_) {
-      presenter_->AddUIDrawerFromUIThread(this, z_order_);
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    // Check if already added.
+    if (std::find(dialogs_.cbegin(), dialogs_.cend(), dialog) != dialogs_.cend()) {
+      return;
     }
+    dialogs_.push_back(dialog);
+    if (attached_) {
+      // Not the first dialog, or the only one was removed from within a dialog's
+      // Draw function and this one is added in the same frame: re-registering the
+      // ImGuiDrawer then may result in ImGui being drawn multiple times in the
+      // current frame.
+      return;
+    }
+    attached_ = true;
+    window_->AddInputListener(this, z_order_);
   }
-  dialogs_.push_back(dialog);
+  // (With a presenter all of this is the UI thread's.)
+  if (presenter_) {
+    presenter_->AddUIDrawerFromUIThread(this, z_order_);
+  }
 }
 
 void ImGuiDrawer::RemoveDialog(ImGuiDialog* dialog) {
   assert_not_null(dialog);
-  auto it = std::find(dialogs_.cbegin(), dialogs_.cend(), dialog);
-  if (it == dialogs_.cend()) {
-    return;
+  bool drawing;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = std::find(dialogs_.cbegin(), dialogs_.cend(), dialog);
+    if (it == dialogs_.cend()) {
+      return;
+    }
+    drawing = IsDrawingDialogs();
+    if (drawing) {
+      // Actualize the next dialog index after the erasure from the vector.
+      size_t existing_index = size_t(std::distance(dialogs_.cbegin(), it));
+      if (dialog_loop_next_index_ > existing_index) {
+        --dialog_loop_next_index_;
+      }
+    }
+    dialogs_.erase(it);
   }
-  if (IsDrawingDialogs()) {
-    // Actualize the next dialog index after the erasure from the vector.
-    size_t existing_index = size_t(std::distance(dialogs_.cbegin(), it));
-    if (dialog_loop_next_index_ > existing_index) {
-      --dialog_loop_next_index_;
-    }
-  }
-  dialogs_.erase(it);
-  if (!IsDrawingDialogs()) {
-    bool any_nav = false;
-    for (ImGuiDialog* d : dialogs_) {
-      any_nav = any_nav || d->WantsGamepadNavigation();
-    }
-    if (!any_nav) {
-      ReleaseGamepadNavigation();
-    }
+  if (!drawing && !AnyDialogWantsGamepadNavigation()) {
+    ReleaseGamepadNavigation();
   }
   DetachIfLastDialogRemoved();
+}
+
+std::vector<ImGuiDialog*> ImGuiDrawer::Dialogs() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return dialogs_;
+}
+
+bool ImGuiDrawer::AnyDialogWantsGamepadNavigation() const {
+  for (ImGuiDialog* d : Dialogs()) {
+    if (d->WantsGamepadNavigation()) {
+      return true;
+    }
+  }
+  return false;
 }
 
 void ImGuiDrawer::Initialize() {
@@ -367,13 +384,13 @@ void ImGuiDrawer::SetPresenter(Presenter* new_presenter) {
     if (presenter_ == new_presenter) {
       return;
     }
-    if (!dialogs_.empty()) {
+    if (HasDialogs()) {
       presenter_->RemoveUIDrawerFromUIThread(this);
     }
   }
   presenter_ = new_presenter;
   if (presenter_) {
-    if (!dialogs_.empty()) {
+    if (HasDialogs()) {
       presenter_->AddUIDrawerFromUIThread(this, z_order_);
     }
   }
@@ -404,20 +421,25 @@ void ImGuiDrawer::Draw(UIDrawContext& ui_draw_context) {
     // A drawer target has been attached, but an immediate drawer hasn't yet.
     return;
   }
+  {
+    std::lock_guard<std::recursive_mutex> imgui_lock(imgui_mutex_);
+    DrawLocked(ui_draw_context);
+  }
+  ReleaseGamepadNavigationIfOwed();
+}
 
+void ImGuiDrawer::DrawLocked(UIDrawContext& ui_draw_context) {
   // In detached mode the app's immediate drawer (and the renderer device
   // backing it) may only become usable on the first frame, after the guest
   // creates its D3D device. Upload the font atlas lazily and idempotently;
   // SetupFontTexture early-returns once font_texture_ is set.
   SetupFontTexture();
 
-  if (dialogs_.empty()) {
+  if (!HasDialogs()) {
     return;
   }
 
-  ImGui::SetCurrentContext(internal_state_);
-
-  ImGuiIO& io = ImGui::GetIO();
+  ImGuiIO& io = GetIO();  // with the window's events since the last frame
 
   uint64_t current_frame_time_ticks = rex::chrono::Clock::QueryHostTickCount();
   io.DeltaTime =
@@ -435,14 +457,23 @@ void ImGuiDrawer::Draw(UIDrawContext& ui_draw_context) {
 
   UpdateGamepadNavigation();
 
+  in_frame_ = true;
   ImGui::NewFrame();
+  wants_input_.store(io.WantCaptureMouse || io.WantCaptureKeyboard, std::memory_order_relaxed);
 
-  assert_true(!IsDrawingDialogs());
-  dialog_loop_next_index_ = 0;
-  while (dialog_loop_next_index_ < dialogs_.size()) {
-    dialogs_[dialog_loop_next_index_++]->Draw();
+  {
+    std::unique_lock<std::mutex> lock(mutex_);
+    assert_true(!IsDrawingDialogs());
+    dialog_loop_next_index_ = 0;
+    while (dialog_loop_next_index_ < dialogs_.size()) {
+      ImGuiDialog* dialog = dialogs_[dialog_loop_next_index_++];
+      // The dialog may add and remove dialogs, itself included.
+      lock.unlock();
+      dialog->Draw();
+      lock.lock();
+    }
+    dialog_loop_next_index_ = SIZE_MAX;
   }
-  dialog_loop_next_index_ = SIZE_MAX;
 
   ImGui::Render();
   ImDrawData* draw_data = ImGui::GetDrawData();
@@ -454,24 +485,19 @@ void ImGuiDrawer::Draw(UIDrawContext& ui_draw_context) {
     reset_mouse_position_after_next_frame_ = false;
     io.MousePos = ImVec2(-FLT_MAX, -FLT_MAX);
   }
+  in_frame_ = false;
 
   // A navigation dialog closed during this frame: give the gamepads back now (the deferred work it
   // queued, such as starting the runtime and its SDL input driver, runs before the next frame).
-  if (gamepad_nav_active_) {
-    bool any_nav = false;
-    for (ImGuiDialog* d : dialogs_) {
-      any_nav = any_nav || d->WantsGamepadNavigation();
-    }
-    if (!any_nav) {
-      ReleaseGamepadNavigation();
-    }
+  if (gamepad_nav_active_ && !AnyDialogWantsGamepadNavigation()) {
+    ReleaseGamepadNavigation();
   }
 
   // Detaching is deferred if the last dialog is removed during drawing, perform
   // it now if needed.
   DetachIfLastDialogRemoved();
 
-  if (!dialogs_.empty()) {
+  if (HasDialogs()) {
     // Repaint (and handle input) continuously if still active. In detached mode
     // there is no presenter; the app drives repaint via its own present loop.
     if (presenter_) {
@@ -518,8 +544,96 @@ void ImGuiDrawer::RenderDrawLists(ImDrawData* data, UIDrawContext& ui_draw_conte
 }
 
 ImGuiIO& ImGuiDrawer::GetIO() {
+  TryApplyInput();
   ImGui::SetCurrentContext(internal_state_);
   return ImGui::GetIO();
+}
+
+void ImGuiDrawer::TryApplyInput() {
+  {
+    std::unique_lock<std::recursive_mutex> lock(imgui_mutex_, std::try_to_lock);
+    if (lock.owns_lock() && !in_frame_) {
+      ApplyInput();
+    }
+  }
+  ReleaseGamepadNavigationIfOwed();
+}
+
+void ImGuiDrawer::ApplyInput() {
+  ImGui::SetCurrentContext(internal_state_);
+  ImGuiIO& io = ImGui::GetIO();
+  bool clear;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (input_events_.empty() && !clear_input_) {
+      // All that was queued has been applied, so a button that is not down here
+      // any more was let go by the app, which also saw to the mouse capture.
+      for (int button = 0; button < 2; ++button) {
+        if (!io.MouseDown[button]) {
+          mouse_buttons_down_ &= ~(uint32_t(1) << button);
+        }
+      }
+      return;
+    }
+    clear = std::exchange(clear_input_, false);
+    input_events_applying_.swap(input_events_);
+  }
+  if (clear) {
+    io.MousePos = ImVec2(-FLT_MAX, -FLT_MAX);
+    std::memset(io.MouseDown, 0, sizeof(io.MouseDown));
+    io.ClearInputKeys();
+    reset_mouse_position_after_next_frame_ = false;
+  }
+  for (const InputEvent& e : input_events_applying_) {
+    switch (e.type) {
+      case InputEvent::Type::kKey:
+        if (auto imGuiKey = VirtualKeyToImGuiKey(e.key); imGuiKey) {
+          io.AddKeyEvent(*imGuiKey, e.down);
+        }
+        switch (e.key) {
+          case VirtualKey::kShift:
+            io.KeyShift = e.down;
+            break;
+          case VirtualKey::kControl:
+            io.KeyCtrl = e.down;
+            break;
+          case VirtualKey::kMenu:
+            // FIXME(Triang3l): Doesn't work in xenia-ui-window-demo.
+            io.KeyAlt = e.down;
+            break;
+          case VirtualKey::kLWin:
+            io.KeySuper = e.down;
+            break;
+          default:
+            break;
+        }
+        break;
+      case InputEvent::Type::kCharacter:
+        io.AddInputCharacter(e.character);
+        break;
+      case InputEvent::Type::kMouseMove:
+        io.MousePos = ImVec2(e.x, e.y);
+        reset_mouse_position_after_next_frame_ = false;
+        break;
+      case InputEvent::Type::kMouseButton:
+        io.MouseDown[e.button] = e.down;
+        break;
+      case InputEvent::Type::kMouseWheel:
+        io.MouseWheel += e.wheel;
+        break;
+      case InputEvent::Type::kMouseButtonsUp:
+        std::memset(io.MouseDown, 0, sizeof(io.MouseDown));
+        break;
+      case InputEvent::Type::kTouch:
+        io.MousePos = ImVec2(e.x, e.y);
+        io.MouseDown[0] = e.down;
+        // Make sure that after a touch, the ImGui mouse isn't hovering over
+        // anything.
+        reset_mouse_position_after_next_frame_ = !e.down;
+        break;
+    }
+  }
+  input_events_applying_.clear();
 }
 
 void ImGuiDrawer::OnKeyDown(KeyEvent& e) {
@@ -531,50 +645,31 @@ void ImGuiDrawer::OnKeyUp(KeyEvent& e) {
 }
 
 void ImGuiDrawer::OnKeyChar(KeyEvent& e) {
-  auto& io = GetIO();
   // TODO(Triang3l): Accept the Unicode character.
   unsigned int character = static_cast<unsigned int>(e.virtual_key());
   if (character > 0 && character < 0x10000) {
-    io.AddInputCharacter(character);
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (attached_) {
+      input_events_.push_back({.type = InputEvent::Type::kCharacter, .character = character});
+    }
     e.set_handled(true);
   }
 }
 
 void ImGuiDrawer::OnMouseDown(MouseEvent& e) {
-  SwitchToPhysicalMouseAndUpdateMousePosition(e);
-  auto& io = GetIO();
-  int button = -1;
-  switch (e.button()) {
-    case rex::ui::MouseEvent::Button::kLeft: {
-      button = 0;
-      break;
-    }
-    case rex::ui::MouseEvent::Button::kRight: {
-      button = 1;
-      break;
-    }
-    default: {
-      // Ignored.
-      break;
-    }
-  }
-  if (button >= 0 && button < std::size(io.MouseDown)) {
-    if (!io.MouseDown[button]) {
-      if (!ImGui::IsAnyMouseDown()) {
-        window_->CaptureMouse();
-      }
-      io.MouseDown[button] = true;
-    }
-  }
+  OnMouseButton(e, true);
 }
 
 void ImGuiDrawer::OnMouseMove(MouseEvent& e) {
+  std::lock_guard<std::mutex> lock(mutex_);
   SwitchToPhysicalMouseAndUpdateMousePosition(e);
 }
 
 void ImGuiDrawer::OnMouseUp(MouseEvent& e) {
-  SwitchToPhysicalMouseAndUpdateMousePosition(e);
-  auto& io = GetIO();
+  OnMouseButton(e, false);
+}
+
+void ImGuiDrawer::OnMouseButton(const MouseEvent& e, bool is_down) {
   int button = -1;
   switch (e.button()) {
     case rex::ui::MouseEvent::Button::kLeft: {
@@ -590,110 +685,105 @@ void ImGuiDrawer::OnMouseUp(MouseEvent& e) {
       break;
     }
   }
-  if (button >= 0 && button < std::size(io.MouseDown)) {
-    if (io.MouseDown[button]) {
-      io.MouseDown[button] = false;
-      if (!ImGui::IsAnyMouseDown()) {
-        window_->ReleaseMouse();
-      }
+  bool capture = false, release = false;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    SwitchToPhysicalMouseAndUpdateMousePosition(e);
+    if (button >= 0 && attached_) {
+      const uint32_t before = mouse_buttons_down_;
+      const uint32_t bit = uint32_t(1) << button;
+      mouse_buttons_down_ = is_down ? before | bit : before & ~bit;
+      capture = !before && mouse_buttons_down_;
+      release = before && !mouse_buttons_down_;
+      input_events_.push_back(
+          {.type = InputEvent::Type::kMouseButton, .down = is_down, .button = button});
     }
+  }
+  if (capture) {
+    window_->CaptureMouse();
+  }
+  if (release) {
+    window_->ReleaseMouse();
   }
 }
 
 void ImGuiDrawer::OnMouseWheel(MouseEvent& e) {
+  std::lock_guard<std::mutex> lock(mutex_);
   SwitchToPhysicalMouseAndUpdateMousePosition(e);
-  auto& io = GetIO();
-  io.MouseWheel += float(e.scroll_y()) / float(MouseEvent::kScrollPerDetent);
+  if (attached_) {
+    input_events_.push_back({.type = InputEvent::Type::kMouseWheel,
+                             .wheel = float(e.scroll_y()) / float(MouseEvent::kScrollPerDetent)});
+  }
 }
 
 void ImGuiDrawer::OnTouchEvent(TouchEvent& e) {
-  auto& io = GetIO();
   TouchEvent::Action action = e.action();
   uint32_t pointer_id = e.pointer_id();
-  if (action == TouchEvent::Action::kDown) {
-    // The latest pointer needs to be controlling the ImGui mouse.
-    if (touch_pointer_id_ == TouchEvent::kPointerIDNone) {
-      // Switching from the mouse to touch input.
-      if (ImGui::IsAnyMouseDown()) {
-        std::memset(io.MouseDown, 0, sizeof(io.MouseDown));
-        window_->ReleaseMouse();
-      }
-    }
-    touch_pointer_id_ = pointer_id;
-  } else {
-    if (pointer_id != touch_pointer_id_) {
+  bool release = false;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!attached_) {
       return;
     }
+    if (action == TouchEvent::Action::kDown) {
+      // The latest pointer needs to be controlling the ImGui mouse.
+      if (touch_pointer_id_ == TouchEvent::kPointerIDNone) {
+        // Switching from the mouse to touch input.
+        if (mouse_buttons_down_) {
+          mouse_buttons_down_ = 0;
+          input_events_.push_back({.type = InputEvent::Type::kMouseButtonsUp});
+          release = true;
+        }
+      }
+      touch_pointer_id_ = pointer_id;
+    } else {
+      if (pointer_id != touch_pointer_id_) {
+        return;
+      }
+    }
+    const bool up = action == TouchEvent::Action::kUp || action == TouchEvent::Action::kCancel;
+    if (up) {
+      touch_pointer_id_ = TouchEvent::kPointerIDNone;
+    }
+    QueueMousePosition(InputEvent::Type::kTouch, e.x(), e.y(), !up);
   }
-  UpdateMousePosition(e.x(), e.y());
-  if (action == TouchEvent::Action::kUp || action == TouchEvent::Action::kCancel) {
-    io.MouseDown[0] = false;
-    touch_pointer_id_ = TouchEvent::kPointerIDNone;
-    // Make sure that after a touch, the ImGui mouse isn't hovering over
-    // anything.
-    reset_mouse_position_after_next_frame_ = true;
-  } else {
-    io.MouseDown[0] = true;
-    reset_mouse_position_after_next_frame_ = false;
-  }
-}
-
-void ImGuiDrawer::ClearInput() {
-  auto& io = GetIO();
-  if (touch_pointer_id_ == TouchEvent::kPointerIDNone && ImGui::IsAnyMouseDown()) {
+  if (release) {
     window_->ReleaseMouse();
   }
-  io.MousePos = ImVec2(-FLT_MAX, -FLT_MAX);
-  std::memset(io.MouseDown, 0, sizeof(io.MouseDown));
-  io.ClearInputKeys();
-  touch_pointer_id_ = TouchEvent::kPointerIDNone;
-  reset_mouse_position_after_next_frame_ = false;
 }
 
 void ImGuiDrawer::OnKey(KeyEvent& e, bool is_down) {
-  auto& io = GetIO();
-  const VirtualKey virtual_key = e.virtual_key();
-  if (auto imGuiKey = VirtualKeyToImGuiKey(virtual_key); imGuiKey) {
-    io.AddKeyEvent(*imGuiKey, is_down);
-  }
-  switch (virtual_key) {
-    case VirtualKey::kShift:
-      io.KeyShift = is_down;
-      break;
-    case VirtualKey::kControl:
-      io.KeyCtrl = is_down;
-      break;
-    case VirtualKey::kMenu:
-      // FIXME(Triang3l): Doesn't work in xenia-ui-window-demo.
-      io.KeyAlt = is_down;
-      break;
-    case VirtualKey::kLWin:
-      io.KeySuper = is_down;
-      break;
-    default:
-      break;
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (attached_) {
+    input_events_.push_back(
+        {.type = InputEvent::Type::kKey, .down = is_down, .key = e.virtual_key()});
   }
 }
 
-void ImGuiDrawer::UpdateMousePosition(float x, float y) {
-  auto& io = GetIO();
+void ImGuiDrawer::QueueMousePosition(InputEvent::Type type, float x, float y, bool down) {
+  if (!attached_) {
+    return;
+  }
   float physical_to_logical = float(window_->GetMediumDpi()) / float(window_->GetDpi());
-  io.MousePos.x = x * physical_to_logical;
-  io.MousePos.y = y * physical_to_logical;
+  if (type == InputEvent::Type::kMouseMove && !input_events_.empty() &&
+      input_events_.back().type == type) {
+    // Only where it is matters. (Nothing may be drawn for a long time.)
+    input_events_.pop_back();
+  }
+  input_events_.push_back(
+      {.type = type, .down = down, .x = x * physical_to_logical, .y = y * physical_to_logical});
 }
 
 void ImGuiDrawer::SwitchToPhysicalMouseAndUpdateMousePosition(const MouseEvent& e) {
-  if (touch_pointer_id_ != TouchEvent::kPointerIDNone) {
+  if (attached_ && touch_pointer_id_ != TouchEvent::kPointerIDNone) {
     touch_pointer_id_ = TouchEvent::kPointerIDNone;
-    auto& io = GetIO();
-    std::memset(io.MouseDown, 0, sizeof(io.MouseDown));
+    input_events_.push_back({.type = InputEvent::Type::kMouseButtonsUp});
     // Nothing needs to be done regarding CaptureMouse and ReleaseMouse - all
     // buttons as well as mouse capture have been released when switching to
     // touch input, the mouse is never captured during touch input, and now
     // resetting to no buttons down (therefore not capturing).
   }
-  reset_mouse_position_after_next_frame_ = false;
-  UpdateMousePosition(float(e.x()), float(e.y()));
+  QueueMousePosition(InputEvent::Type::kMouseMove, float(e.x()), float(e.y()));
 }
 
 namespace {
@@ -757,7 +847,7 @@ void ImGuiDrawer::UpdateGamepadNavigation() {
   bool want = false;
   bool want_keyboard = false;
   bool stick_moves = false;
-  for (ImGuiDialog* d : dialogs_) {
+  for (ImGuiDialog* d : Dialogs()) {
     if (d->WantsGamepadNavigation()) {
       want = true;
       want_keyboard = want_keyboard || d->WantsKeyboardNavigation();
@@ -894,7 +984,28 @@ void ImGuiDrawer::UpdateGamepadNavigation() {
   }
 }
 
+void ImGuiDrawer::ReleaseGamepadNavigationIfOwed() {
+  // (An exchange, not a load: it must not be done before the lock was let go.)
+  if (gamepad_release_owed_.exchange(false) && !AnyDialogWantsGamepadNavigation()) {
+    ReleaseGamepadNavigation();
+  }
+}
+
 void ImGuiDrawer::ReleaseGamepadNavigation() {
+  std::unique_lock<std::recursive_mutex> lock(imgui_mutex_, std::try_to_lock);
+  if (!lock.owns_lock()) {
+    // Another thread draws. Leave a note, then try once more: either that thread
+    // has not let go yet and finds the note when it does, or the lock is free.
+    gamepad_release_owed_.store(true);
+    if (!lock.try_lock()) {
+      return;
+    }
+  }
+  if (in_frame_) {
+    // From inside a dialog's own drawing: when the frame is done.
+    gamepad_release_owed_.store(true);
+    return;
+  }
   if (!gamepad_nav_active_) {
     return;
   }
@@ -916,14 +1027,15 @@ void ImGuiDrawer::ReleaseGamepadNavigation() {
   }
   nav_keys_down_ = 0;
   nav_keys_armed_ = 0;
-  for (void* pad : nav_gamepads_) {
+  const std::vector<void*> pads = std::exchange(nav_gamepads_, {});
+  const bool subsystem_held = std::exchange(gamepad_subsystem_held_, false);
+  lock.unlock();  // SDL may take its time: not for a frame to wait for
+  for (void* pad : pads) {
     SDL_CloseGamepad(static_cast<SDL_Gamepad*>(pad));
   }
-  nav_gamepads_.clear();
-  if (gamepad_subsystem_held_) {
+  if (subsystem_held) {
     SDL_FlushEvents(SDL_EVENT_JOYSTICK_AXIS_MOTION, SDL_EVENT_FINGER_DOWN - 1);
     SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
-    gamepad_subsystem_held_ = false;
   }
 }
 
@@ -932,20 +1044,32 @@ void ImGuiDrawer::DetachIfLastDialogRemoved() {
   // only dialog, then adding a dialog, from within a dialog's Draw function,
   // re-registering the ImGuiDrawer may result in ImGui being drawn multiple
   // times in the current frame.
-  if (!dialogs_.empty() || IsDrawingDialogs()) {
-    return;
+  bool release_mouse;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!attached_ || !dialogs_.empty() || IsDrawingDialogs()) {
+      return;
+    }
+    attached_ = false;
+    window_->RemoveInputListener(this);
+    // Clear all input since no input will be received anymore, and when the
+    // drawer becomes active again, it'd have an outdated input state otherwise
+    // which will be persistent until new events actualize individual input
+    // properties.
+    input_events_.clear();
+    clear_input_ = true;
+    release_mouse = std::exchange(mouse_buttons_down_, 0) != 0;
+    touch_pointer_id_ = TouchEvent::kPointerIDNone;
   }
   if (presenter_) {
     presenter_->RemoveUIDrawerFromUIThread(this);
   }
-  window_->RemoveInputListener(this);
   // Nothing is drawn any more, so no text box is waiting for text.
   window_->SetTextInputWanted(false);
-  // Clear all input since no input will be received anymore, and when the
-  // drawer becomes active again, it'd have an outdated input state otherwise
-  // which will be persistent until new events actualize individual input
-  // properties.
-  ClearInput();
+  if (release_mouse) {
+    window_->ReleaseMouse();
+  }
+  TryApplyInput();  // clears ImGui's side now if nothing draws, otherwise the next frame does
 }
 
 }  // namespace ui
