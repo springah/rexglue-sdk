@@ -76,6 +76,13 @@ class InputDriver {
   virtual X_RESULT WheelFFDeviceControl(uint32_t /*user_index*/, uint32_t /*command*/) {
     return X_ERROR_DEVICE_NOT_CONNECTED;
   }
+  // Force feedback: the two rumble motors a title would drive on a gamepad,
+  // 0..65535, felt as a vibration of the wheel. A wheel that cannot play one
+  // answers success all the same.
+  virtual X_RESULT WheelFFSetRumble(uint32_t /*user_index*/, uint16_t /*left*/,
+                                    uint16_t /*right*/) {
+    return X_ERROR_DEVICE_NOT_CONNECTED;
+  }
   // Force feedback: overall strength, 0..kFFGainMax.
   virtual X_RESULT WheelFFSetGain(uint32_t /*user_index*/, uint32_t /*gain*/) {
     return X_ERROR_DEVICE_NOT_CONNECTED;

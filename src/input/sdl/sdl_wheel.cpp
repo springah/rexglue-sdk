@@ -72,6 +72,15 @@ REXCVAR_DEFINE_BOOL(wheel_force_feedback_light_steering, true, "Input",
 REXCVAR_DEFINE_BOOL(wheel_force_feedback_flip_push, false, "Input",
                     "Wheel: turn the sideways push of a collision around (for a wheel that pushes "
                     "toward the wall instead of away from it)");
+// 0 until a port has checked what its game sends: the one title known to use the
+// call (SEGA Rally Online Arcade) scrambles the value on its way there. Not in
+// the general list of settings: a port that uses it gives it a row of its own.
+REXCVAR_DEFINE_INT32(wheel_force_feedback_rumble, 0, "Input",
+                     "Wheel: how much of the game's rumble (the road surface) is felt as a "
+                     "vibration of the wheel, in percent of the wheel's force at full rumble, "
+                     "before the overall strength. 0 = none")
+    .range(0, 100)
+    .debug_only();
 // A property of the title, not of the wheel: a port sets it, a player has no use
 // for it (the player's setting is the one above, applied after this one).
 REXCVAR_DEFINE_BOOL(wheel_force_feedback_ignore_direction_flag, false, "Input",
@@ -431,6 +440,7 @@ void SDLWheel::Close() {
       }
     }
   }
+  rumble_.level = 0.0f;
   // A "continue" sent while the wheel is out would be missed, and the forces
   // stay off for good; a title that is still paused sends no force anyway.
   ff_paused_ = false;
@@ -1389,6 +1399,10 @@ constexpr uint32_t kMaxFFLogLines = 3000;
 constexpr uint64_t kUpdateMinMs = 8;
 constexpr uint64_t kUpdateSmallMs = 100;
 constexpr int kUpdateStep = 328;  // 1 % of 32767
+// The rumble: at most 30 changes a second, of at least 2 % of the wheel's force.
+constexpr uint64_t kRumbleMinMs = 33;
+constexpr int kRumbleStep = 655;
+constexpr Uint16 kRumblePeriodMs = 40;  // 25 a second: a buzz, not a shove
 // After a refused update: at most one try a second.
 constexpr uint64_t kUpdateRefusedMs = 1000;
 
@@ -1696,9 +1710,16 @@ void SDLWheel::CloseHaptic() {
         SDL_DestroyHapticEffect(haptic_, effect.sdl_id);
       }
     }
+    if (rumble_.sdl_id >= 0) {
+      SDL_StopHapticEffect(haptic_, rumble_.sdl_id);
+      SDL_DestroyHapticEffect(haptic_, rumble_.sdl_id);
+    }
     SDL_CloseHaptic(haptic_);
     haptic_ = nullptr;
   }
+  const float rumble_level = rumble_.level;
+  rumble_ = Rumble{};  // made again when it is next needed
+  rumble_.level = rumble_level;
   // The definitions stay (the title sends them once); nothing is on a device.
   for (Effect& effect : effects_) {
     effect.sdl_id = -1;
@@ -2094,6 +2115,7 @@ void SDLWheel::FFTick() {
     }
   }
   StreamSummary(false);
+  SyncRumble();
 }
 
 bool SDLWheel::FFReset() {
@@ -2115,6 +2137,8 @@ bool SDLWheel::FFReset() {
   // (DirectInput's reset leaves the actuators off. Here they are on after one:
   // a title that sends a reset and never "actuators on" has its forces.)
   ff_actuators_on_ = true;
+  rumble_.level = 0.0f;
+  SyncRumble();
   ApplyGain();
   if (FFSay(false)) {
     REXLOG_WARN(
@@ -2448,7 +2472,105 @@ bool SDLWheel::FFDeviceControl(uint32_t command) {
       UpdateDeviceEffects(what, false);
     }
   }
+  if (command == kFFDeviceStopAll) {
+    rumble_.level = 0.0f;
+  }
+  SyncRumble();
   return true;
+}
+
+bool SDLWheel::FFSetRumble(uint16_t left, uint16_t right) {
+  if (!has_force_feedback()) {
+    return false;
+  }
+  // One motor on a wheel: the stronger of the two.
+  rumble_.level = static_cast<float>(std::max(left, right)) / 65535.0f;
+  SyncRumble();
+  return true;
+}
+
+void SDLWheel::SyncRumble() {
+  SayRumble();
+  const int percent = std::clamp(REXCVAR_GET(wheel_force_feedback_rumble), 0, 100);
+  const Sint16 magnitude =
+      Level16(rumble_.level * static_cast<float>(percent) / 100.0f * GainFraction());
+  if (magnitude == rumble_.sent || (joystick_ && !haptic_)) {
+    return;
+  }
+  const uint64_t now = SDL_GetTicks();
+  if (magnitude != 0 && rumble_.sent != 0 &&
+      (now - rumble_.sent_ms < kRumbleMinMs || std::abs(magnitude - rumble_.sent) < kRumbleStep)) {
+    return;  // the next call or tick looks again
+  }
+  if (haptic_) {
+    if (rumble_.refused || !(haptic_features_ & SDL_HAPTIC_SINE)) {
+      if (!rumble_.said_dropped && FFSay(false)) {
+        rumble_.said_dropped = true;
+        REXLOG_WARN("wheel: force feedback: the game's rumble is left out: {}",
+                    rumble_.refused ? "the wheel refused it" : "this wheel has no sine effect");
+      }
+      return;
+    }
+    SDL_HapticEffect effect;
+    SDL_zero(effect);
+    effect.type = SDL_HAPTIC_SINE;
+    effect.periodic.direction.type = SDL_HAPTIC_STEERING_AXIS;
+    effect.periodic.length = SDL_HAPTIC_INFINITY;
+    effect.periodic.period = kRumblePeriodMs;
+    effect.periodic.magnitude = magnitude;
+    // No reopening of the device for a refusal here (RecoverHaptic): the forces
+    // that matter do that for themselves.
+    bool ok = true;
+    if (magnitude == 0) {
+      if (rumble_.running) {
+        ok = SDL_StopHapticEffect(haptic_, rumble_.sdl_id);
+        rumble_.running = false;
+      }
+    } else {
+      if (rumble_.sdl_id < 0) {
+        rumble_.sdl_id = SDL_CreateHapticEffect(haptic_, &effect);
+        ok = rumble_.sdl_id >= 0;
+      } else {
+        ok = SDL_UpdateHapticEffect(haptic_, rumble_.sdl_id, &effect);
+      }
+      if (ok && !rumble_.running) {
+        ok = SDL_RunHapticEffect(haptic_, rumble_.sdl_id, 1);
+        rumble_.running = ok;
+      }
+    }
+    if (!ok) {
+      // Nothing may be left shaking with a value that can no longer be changed.
+      if (rumble_.sdl_id >= 0) {
+        SDL_StopHapticEffect(haptic_, rumble_.sdl_id);
+        SDL_DestroyHapticEffect(haptic_, rumble_.sdl_id);
+        rumble_.sdl_id = -1;
+      }
+      rumble_.running = false;
+      rumble_.refused = true;
+      rumble_.sent = 0;
+      return;
+    }
+  }
+  rumble_.sent = magnitude;
+  rumble_.sent_ms = now;
+  SayRumble();
+}
+
+// That the rumble started or stopped, at most once a second.
+void SDLWheel::SayRumble() {
+  const bool playing = rumble_.sent != 0;
+  const uint64_t now = SDL_GetTicks();
+  if (rumble_.said_playing == playing || !StreamLogOn() ||
+      (rumble_.said_ms != 0 && now - rumble_.said_ms < kStreamSummaryMs)) {
+    return;
+  }
+  rumble_.said_playing = playing;
+  rumble_.said_ms = now;
+  StreamLine(playing ? fmt::format("the game's rumble started: {:.0f} % asked for -> SDL sine on "
+                                   "the steering axis, magnitude {}, {} ms{}",
+                                   rumble_.level * 100.0f, rumble_.sent, kRumblePeriodMs,
+                                   haptic_ ? "" : " (dry run)")
+                     : std::string("the game's rumble stopped"));
 }
 
 void SDLWheel::FFHold(bool held) {
@@ -2460,6 +2582,9 @@ void SDLWheel::FFHold(bool held) {
   // effects stay made and keep their running state, only their force goes to
   // nothing and comes back.
   applied_fraction_ = GainFraction();
+  if (has_force_feedback()) {
+    SyncRumble();
+  }
   if (has_force_feedback() && !effects_.empty()) {
     UpdateDeviceEffects(held ? "the game is held still (no force)" : "the game carries on", true);
   }

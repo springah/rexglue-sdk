@@ -377,6 +377,15 @@ X_RESULT InputSystem::WheelFFDeviceControl(uint32_t user_index, uint32_t command
   return X_ERROR_DEVICE_NOT_CONNECTED;
 }
 
+X_RESULT InputSystem::WheelFFSetRumble(uint32_t user_index, uint16_t left, uint16_t right) {
+  for (auto& driver : drivers_) {
+    if (driver->WheelFFSetRumble(user_index, left, right) == X_ERROR_SUCCESS) {
+      return X_ERROR_SUCCESS;
+    }
+  }
+  return X_ERROR_DEVICE_NOT_CONNECTED;
+}
+
 X_RESULT InputSystem::WheelFFSetGain(uint32_t user_index, uint32_t gain) {
   for (auto& driver : drivers_) {
     if (driver->WheelFFSetGain(user_index, gain) == X_ERROR_SUCCESS) {

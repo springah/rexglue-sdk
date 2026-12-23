@@ -99,12 +99,6 @@ rex::input::FFEffect FFReadEffect(mapped_void guest) {
   return effect;
 }
 
-void FFSayOnce(std::atomic<bool>& said, const char* name) {
-  if (!said.exchange(true)) {
-    REXLOG_WARN("{} was called: not implemented (no title was seen to use it)", name);
-  }
-}
-
 }  // namespace
 
 // The title's library wants bit 2 of the word at +8 and bit 0 of the word at
@@ -240,12 +234,19 @@ u32 XInputdFFCancelIo_entry() {
   return FFWheel() ? X_STATUS_SUCCESS : X_STATUS_NOT_SUPPORTED;
 }
 
-// Arguments unknown: no title was seen to call it. (A pad's rumble motors go
-// through XamInputSetState.)
-u32 XInputdFFSetRumble_entry() {
-  static std::atomic<bool> said{false};
-  FFSayOnce(said, "XInputdFFSetRumble");
-  return X_STATUS_NOT_SUPPORTED;
+// A title's rumble motors while its pad is a wheel with force feedback (a pad's
+// go through XamInputSetState). The same two words, passed on as they come.
+u32 XInputdFFSetRumble_entry(u32 device_context, ppc_ptr_t<rex::input::X_INPUT_VIBRATION> vibration,
+                             u32 overlapped_ptr) {
+  auto* input = FFInput();
+  if (!input || !vibration) {
+    return X_STATUS_NOT_SUPPORTED;
+  }
+  if (input->WheelFFSetRumble(rex::input::kWheelUserIndex, vibration->left_motor_speed,
+                              vibration->right_motor_speed) != X_ERROR_SUCCESS) {
+    return X_STATUS_NOT_SUPPORTED;
+  }
+  return FFCompleteAsync(overlapped_ptr);
 }
 
 u32 HidReadKeys_entry(u32 unk1, u32 unk2, u32 unk3) {

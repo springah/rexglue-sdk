@@ -277,6 +277,14 @@ X_RESULT SDLInputDriver::WheelFFDeviceControl(uint32_t user_index, uint32_t comm
   return wheel_.FFDeviceControl(command) ? X_ERROR_SUCCESS : X_ERROR_DEVICE_NOT_CONNECTED;
 }
 
+X_RESULT SDLInputDriver::WheelFFSetRumble(uint32_t user_index, uint16_t left, uint16_t right) {
+  if (!WheelReachable(user_index)) {
+    return X_ERROR_DEVICE_NOT_CONNECTED;
+  }
+  auto guard = DrainAndLock();
+  return wheel_.FFSetRumble(left, right) ? X_ERROR_SUCCESS : X_ERROR_DEVICE_NOT_CONNECTED;
+}
+
 X_RESULT SDLInputDriver::WheelFFSetGain(uint32_t user_index, uint32_t gain) {
   if (!WheelReachable(user_index)) {
     return X_ERROR_DEVICE_NOT_CONNECTED;

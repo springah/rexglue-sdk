@@ -75,6 +75,10 @@ class SDLWheel {
   // FFDeviceCommand, all but the reset (that is FFReset). False without force
   // feedback; a command that is not one of them does nothing.
   bool FFDeviceControl(uint32_t command);
+  // The title's rumble motors as a small vibration of the wheel, scaled by
+  // wheel_force_feedback_rumble (0, the default = none) and by everything that
+  // scales the other forces.
+  bool FFSetRumble(uint16_t left, uint16_t right);
   bool FFSetGain(uint32_t gain);
   // The title held still by the app: every effect is updated in place to no
   // force (as at a gain of 0), and back to the title's gain and the player's
@@ -327,6 +331,24 @@ class SDLWheel {
     uint32_t lines = 0;
   };
   Stream stream_;
+
+  // The rumble effect: made on the device the first time there is something to
+  // play. `level` is what the title asked for, 0..1.
+  struct Rumble {
+    float level = 0.0f;
+    int sdl_id = -1;
+    bool running = false;
+    bool refused = false;  // the device would not make or start it: not tried again
+    Sint16 sent = 0;       // the magnitude the device (or the dry run) has
+    uint64_t sent_ms = 0;
+    bool said_playing = false;
+    uint64_t said_ms = 0;
+    bool said_dropped = false;
+  };
+  Rumble rumble_;
+  // Brings the device to what rumble_.level and the settings come to now.
+  void SyncRumble();
+  void SayRumble();
 
   // The force-feedback test a settings screen started (FFTest).
   struct Test {
