@@ -69,9 +69,16 @@ class SDLWheel {
   bool FFOperate(const FFOperation* operations, size_t count);
   // A new value for an effect the title defined, changed in place: never
   // stopped, removed or made again, so it can come at every step of a race.
-  // What reaches the device is limited (SendUpdate); the last value is always
-  // kept, and is what a pause, a changed setting or a reopening comes back to.
+  // What reaches the device is limited (SendUpdate). Such an effect has a force
+  // only while updates keep coming: it goes to none when they stop (FFWatch),
+  // when an update is refused, and through a pause, a hold, a new start, a
+  // replug or a reopening; the next update then brings it back, fading in.
   bool FFUpdateEffect(const FFEffect& def);
+  // Takes the force off effects whose updates have stopped, and tries again what
+  // the device refused. Called at every look at the wheel and, so that a title
+  // that hangs is covered, from a thread of the driver's own. True while there
+  // is an updated force to watch.
+  bool FFWatch();
   // FFDeviceCommand, all but the reset (that is FFReset). False without force
   // feedback; a command that is not one of them does nothing.
   bool FFDeviceControl(uint32_t command);
@@ -226,7 +233,12 @@ class SDLWheel {
     // The title updates it in place (FFUpdateEffect).
     bool streamed = false;
     bool start_again = false;  // a start came for an effect with an end of its own
-    bool pending = false;      // the title's last value has not been sent yet
+    bool waiting = false;      // streamed: no force until the title's next update
+    uint64_t update_ms = 0;    // the title's last update
+    uint64_t fade_in_ms = 0;   // when the present fade-in began
+    // Stopped on the device because it refused an update (or a start): no force
+    // until it takes one again.
+    bool halted = false;
     bool sent_valid = false;   // `sent` is what the device (or the dry run) has
     SDL_HapticEffect sent = {};
     uint64_t sent_ms = 0;
@@ -240,6 +252,7 @@ class SDLWheel {
     int dead_zone = 0;
     bool light_steering = true;
     bool ignore_flag = false;
+    int updated_limit = 25;
     bool operator==(const FFSettings&) const = default;
   };
   FFSettings CurrentFFSettings() const;
@@ -262,7 +275,15 @@ class SDLWheel {
   bool button_layout_said_ = false;
   // The title's effect as an SDL effect at `scale` (0..1) of its strength.
   // False for a type that has no SDL counterpart. `what` gets a description.
-  bool Translate(const FFEffect& def, float scale, SDL_HapticEffect* out, std::string* what) const;
+  // `limit`: a sideways push at most this strong, 0..1 of the wheel's force.
+  bool Translate(const FFEffect& def, float scale, SDL_HapticEffect* out, std::string* what,
+                 float limit = 1.0f) const;
+  // The same for an effect as it should be on the device now.
+  bool TranslateNow(const Effect& effect, SDL_HapticEffect* out, std::string* what) const;
+  // Of a streamed effect's force, how much is let through now: 0..1.
+  float StreamFactor(const Effect& effect) const;
+  // applied_fraction_, and no streamed force until an update after it was 0.
+  void SetAppliedFraction(float fraction);
   // A sideways push as SDL's level on the steering axis: `rightward` -1..1,
   // + = the rim turns to the right. The one place that decides the sign, for
   // the title's pushes and the tests alike (wheel_force_feedback_flip_push).
@@ -282,9 +303,14 @@ class SDLWheel {
   // `why`: for the log line of each effect; `always`: that line in any log.
   void UpdateDeviceEffects(const char* why, bool always);
   void StartStop(Effect& effect, bool run);
-  // The title's present value of a streamed effect, to the device if the rate
-  // limit allows it now (else it stays pending for the next update or tick).
-  void SendUpdate(Effect& effect);
+  // An effect's present value to the device, if the rate limit allows it now
+  // (else at the next update or look at the wheel).
+  void SendUpdate(Effect& effect, bool may_reopen);
+  // The device refused the effect an update or a start: stopped, then one
+  // reopening if allowed.
+  void Refused(Effect& effect, bool may_reopen);
+  void Halt(Effect& effect);
+  void ResumeHalted(Effect& effect, bool may_reopen);
   // `sdl_effect` is what the device has now.
   static void MarkSent(Effect& effect, const SDL_HapticEffect& sdl_effect);
   // The log of a streamed force: a line when it changed by a step, and one
@@ -338,7 +364,8 @@ class SDLWheel {
     float level = 0.0f;
     int sdl_id = -1;
     bool running = false;
-    bool refused = false;  // the device would not make or start it: not tried again
+    bool refused = false;  // the device would not make, change or start it
+    uint64_t refused_ms = 0;
     Sint16 sent = 0;       // the magnitude the device (or the dry run) has
     uint64_t sent_ms = 0;
     bool said_playing = false;

@@ -152,6 +152,9 @@ u32 XInputdFFUpdateEffect_entry(u32 device_context, mapped_void effect, u32 chan
     rex::input::FFEffect update = FFReadEffect(effect);
     const auto* words = effect.as_array<uint32_t>();
     update.duration_ms = static_cast<uint32_t>(words[4]);
+    if (update.duration_ms == 0xFFFF || update.duration_ms == 0xFFFFFFFF) {
+      update.duration_ms = 0;  // two usual ways to write "endless"
+    }
     if (update.type == rex::input::kFFEffectConstant) {
       update.attack_level = static_cast<uint32_t>(words[7]);
       update.fade_level = static_cast<uint32_t>(words[8]);

@@ -10,6 +10,7 @@
  */
 
 #include <array>
+#include <chrono>
 #include <filesystem>
 
 #include <rex/assert.h>
@@ -50,7 +51,9 @@ SDLInputDriver::SDLInputDriver(rex::ui::Window* window, size_t window_z_order)
       controllers_mutex_(),
       keystroke_states_() {}
 
-SDLInputDriver::~SDLInputDriver() {}
+SDLInputDriver::~SDLInputDriver() {
+  StopWheelWatch();
+}
 
 X_STATUS SDLInputDriver::Setup() {
   if (!TestSDLVersion()) {
@@ -142,6 +145,7 @@ void SDLInputDriver::OnClosing(rex::ui::UIEvent&) {
         controllers_.at(i) = {};
       }
     }
+    StopWheelWatch();
     {
       std::lock_guard<std::mutex> guard(controllers_mutex_);
       wheel_.Shutdown();  // stops any force still playing
@@ -266,7 +270,43 @@ X_RESULT SDLInputDriver::WheelFFUpdateEffect(uint32_t user_index, const FFEffect
     return X_ERROR_DEVICE_NOT_CONNECTED;
   }
   auto guard = DrainAndLock();
-  return wheel_.FFUpdateEffect(effect) ? X_ERROR_SUCCESS : X_ERROR_DEVICE_NOT_CONNECTED;
+  if (!wheel_.FFUpdateEffect(effect)) {
+    return X_ERROR_DEVICE_NOT_CONNECTED;
+  }
+  if (!wheel_watch_active_ && !wheel_watch_quit_) {
+    wheel_watch_active_ = true;
+    if (wheel_watch_thread_.joinable()) {
+      wheel_watch_wake_.notify_one();
+    } else {
+      wheel_watch_thread_ = std::thread([this]() { WheelWatchThread(); });
+    }
+  }
+  return X_ERROR_SUCCESS;
+}
+
+void SDLInputDriver::WheelWatchThread() {
+  std::unique_lock<std::mutex> guard(controllers_mutex_);
+  while (!wheel_watch_quit_) {
+    if (!wheel_watch_active_) {
+      wheel_watch_wake_.wait(guard);
+      continue;
+    }
+    wheel_watch_wake_.wait_for(guard, std::chrono::milliseconds(25));
+    if (!wheel_watch_quit_) {
+      wheel_watch_active_ = wheel_.FFWatch();
+    }
+  }
+}
+
+void SDLInputDriver::StopWheelWatch() {
+  {
+    std::lock_guard<std::mutex> guard(controllers_mutex_);
+    wheel_watch_quit_ = true;
+  }
+  wheel_watch_wake_.notify_all();
+  if (wheel_watch_thread_.joinable()) {
+    wheel_watch_thread_.join();
+  }
 }
 
 X_RESULT SDLInputDriver::WheelFFDeviceControl(uint32_t user_index, uint32_t command) {

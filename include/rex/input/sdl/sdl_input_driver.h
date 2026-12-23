@@ -13,8 +13,10 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <mutex>
 #include <optional>
+#include <thread>
 #include <vector>
 
 #include <rex/input/input_driver.h>
@@ -132,6 +134,16 @@ class SDLInputDriver final : public InputDriver, public rex::ui::WindowListener 
   std::mutex event_queue_mutex_;
   std::vector<SDL_Event> pending_events_;
   std::array<KeystrokeState, HID_SDL_USER_COUNT> keystroke_states_;
+
+  // Watches a force the title updates (SDLWheel::FFWatch), so that it ends even
+  // if the title's own threads hang. Started with the first such update; the
+  // state below is guarded by controllers_mutex_.
+  void WheelWatchThread();
+  void StopWheelWatch();
+  std::thread wheel_watch_thread_;
+  std::condition_variable wheel_watch_wake_;
+  bool wheel_watch_active_ = false;
+  bool wheel_watch_quit_ = false;
 
   // A steering wheel, when there is one: player 1's, beside (not in) the
   // gamepad slots. Guarded by controllers_mutex_.

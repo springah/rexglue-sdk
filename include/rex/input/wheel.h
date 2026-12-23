@@ -202,14 +202,22 @@ struct FFOperation {
   uint32_t op = 0;
 };
 
-// The command of XInputdFFDeviceControl. The numbers are the USB PID "device
-// control" list, which DirectInput's DISFFC_* commands stand for as well.
+// The command of XInputdFFDeviceControl. Not from a console document: the
+// numbers are read as the "device control" list of the USB PID usage page
+// (0x97 enable actuators, 0x98 disable, 0x99 stop all, 0x9A reset, 0x9B pause,
+// 0x9C continue), counted from 1. The effect types (above) are that page's list
+// counted from 1 as well, and Linux's hid-pidff.c has both lists in this order.
+// Titles' use fits 1, 4, 5 and 6; 2 and 3 rest on the order alone. What each
+// does is DirectInput's SendForceFeedbackCommand, whose own numbers are flags:
+// DISFFC_RESET 0x1, STOPALL 0x2, PAUSE 0x4, CONTINUE 0x8, SETACTUATORSON 0x10,
+// SETACTUATORSOFF 0x20 (dinput.h).
 enum FFDeviceCommand : uint32_t {
   kFFDeviceActuatorsOn = 1,   // forces are felt (also the state after a reset)
   kFFDeviceActuatorsOff = 2,  // effects go on, but no force is felt
   kFFDeviceStopAll = 3,       // every effect stopped, still defined; ends a pause
   kFFDeviceReset = 4,         // every effect removed (WheelFFReset)
   kFFDevicePause = 5,         // no force until "continue"; the effects are kept
+                              // (one the title updates: until the next update after it)
   kFFDeviceContinue = 6,
 };
 
