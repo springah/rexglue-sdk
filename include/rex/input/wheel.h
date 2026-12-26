@@ -15,6 +15,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -31,6 +32,9 @@ inline constexpr std::array<std::string_view, 22> kWheelButtonNames = {
     "ls",    "rs",    "up",    "down",  "left",  "right", "shift_up", "shift_down",
     "gear1", "gear2", "gear3", "gear4", "gear5", "gear6",
 };
+// A name may be in wheel_buttons more than once, up to this often: it is held
+// while any of its buttons is.
+inline constexpr size_t kWheelButtonsPerName = 4;
 
 // ── Setting a wheel up by pressing (a settings screen) ──
 // A capture watches the wheel and every other joystick that is not a gamepad
@@ -104,11 +108,15 @@ struct WheelSetupInfo {
   float accelerator = 0.0f;
   float brake = 0.0f;
   WheelAxisInfo steering_axis, accelerator_axis, brake_axis;
-  // The button map in force as name:number pairs, "auto" spelled out.
+  // The button map in force as name:number pairs, "auto" spelled out. A name
+  // with several buttons is there once for each, one after the other.
   std::string buttons_map;
   bool buttons_auto = true;
   // Bit n: kWheelButtonNames[n] is held now, through the map in force.
   uint32_t names_held = 0;
+  // The pairs of buttons_map whose button is held now, in its form and order.
+  // Empty when a gamepad mapping is read (buttons_auto and gamepad_mapping).
+  std::string buttons_held;
   // Raw button numbers held now on the wheel, as "3 7".
   std::string raw_held;
   // Other joysticks that are not gamepads (a capture watches them too).

@@ -119,16 +119,14 @@ class SDLWheel {
     bool half = false;  // rests at the centre: read from there toward `direction`
     DeviceKey device = 0;
   };
-  struct ButtonMap {
-    // Joystick button numbers, -1 = none, and the device each is on. Order of
-    // kWheelButtonNames.
-    std::array<int, 22> button;
-    std::array<DeviceKey, 22> device;
-    ButtonMap() {
-      button.fill(-1);
-      device.fill(0);
-    }
+  struct ButtonRef {
+    int number = -1;
+    DeviceKey device = 0;
+    bool operator==(const ButtonRef&) const = default;
   };
+  // The buttons of each name (none, one or up to kWheelButtonsPerName), in the
+  // order of kWheelButtonNames.
+  using ButtonMap = std::array<std::vector<ButtonRef>, kWheelButtonNames.size()>;
   // A joystick opened besides the wheel because a setting names it.
   struct Extra {
     DeviceKey key = 0;
@@ -171,9 +169,14 @@ class SDLWheel {
                   const char* setting);
   WheelAxisInfo DescribeAxis(const AxisSpec& spec, int default_index, bool pedal) const;
   Inputs ReadInputs() const;
-  bool RawButton(size_t slot) const;
+  bool RawButton(const ButtonRef& button) const;
+  // Any of the name's buttons is held.
+  bool SlotHeld(size_t slot) const;
   // The button map in force as name:number pairs ("auto" spelled out).
   std::string EffectiveButtons() const;
+  static std::string ButtonText(const ButtonRef& button);
+  // Those of button_map_ that are held now, in the same form.
+  std::string HeldButtons() const;
   void LogInputs(const WheelState& state, const Inputs& inputs);
   void CaptureStep();
   void CaptureFinish(WheelCaptureStatus status);

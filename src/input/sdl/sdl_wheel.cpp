@@ -43,7 +43,8 @@ REXCVAR_DEFINE_STRING(
     wheel_buttons, "auto", "Input",
     "Wheel: which joystick button is which, as name:number pairs. Names: a b x "
     "y start back lb rb ls rs up down left right shift_up shift_down gear1..gear6. A button "
-    "on another device: name:vendor:product/number (shift_up:1DD2:100C/0)");
+    "on another device: name:vendor:product/number (shift_up:1DD2:100C/0). A name may be there up "
+    "to four times: any of its buttons does it (gear1:12 gear1:14)");
 REXCVAR_DEFINE_INT32(wheel_rotation, 270, "Input",
                      "Wheel: degrees of rotation, lock to lock, that the wheel is set to in its "
                      "own software. The game turns that into its own steering lock")
@@ -114,7 +115,7 @@ namespace rex::input::sdl {
 
 namespace {
 
-// Order of SDLWheel::ButtonMap::button.
+// Order of SDLWheel::ButtonMap.
 enum ButtonSlot : size_t {
   kSlotA,
   kSlotB,
@@ -587,13 +588,29 @@ void SDLWheel::RefreshConfig() {
           pair);
       continue;
     }
-    const size_t index = static_cast<size_t>(slot - kButtonNames.begin());
-    button_map_.button[index] = number;
-    button_map_.device[index] = device == own_key ? 0 : device;
+    const ButtonRef button{number, device == own_key ? 0 : device};
+    std::vector<ButtonRef>& refs = button_map_[static_cast<size_t>(slot - kButtonNames.begin())];
+    if (std::find(refs.begin(), refs.end(), button) != refs.end())
+      continue;
+    if (refs.size() >= kWheelButtonsPerName) {
+      REXLOG_WARN("wheel: wheel_buttons entry \"{}\" is left out: {} buttons for a name at most",
+                  pair, kWheelButtonsPerName);
+      continue;
+    }
+    refs.push_back(button);
   }
   has_h_shifter_ = false;
   for (size_t slot = kSlotGear1; slot <= kSlotGear6; ++slot) {
-    has_h_shifter_ = has_h_shifter_ || button_map_.button[slot] >= 0;
+    has_h_shifter_ = has_h_shifter_ || !button_map_[slot].empty();
+    for (const ButtonRef& button : button_map_[slot]) {
+      for (size_t lower = kSlotGear1; lower < slot; ++lower) {
+        const std::vector<ButtonRef>& refs = button_map_[lower];
+        if (std::find(refs.begin(), refs.end(), button) != refs.end()) {
+          REXLOG_WARN("wheel: button {} is on {} and on {}: it gives the lower gear",
+                      ButtonText(button), kButtonNames[lower], kButtonNames[slot]);
+        }
+      }
+    }
   }
   extras_dirty_ = true;
   centre_warned_ = 0;
@@ -648,9 +665,9 @@ void SDLWheel::SyncExtras() {
     if (!spec->automatic)
       want(spec->device);
   }
-  for (size_t slot = 0; slot < kSlotCount; ++slot) {
-    if (button_map_.button[slot] >= 0)
-      want(button_map_.device[slot]);
+  for (const std::vector<ButtonRef>& refs : button_map_) {
+    for (const ButtonRef& button : refs)
+      want(button.device);
   }
   for (auto it = extras_.begin(); it != extras_.end();) {
     if (std::find(wanted.begin(), wanted.end(), it->key) == wanted.end()) {
@@ -806,14 +823,16 @@ float SDLWheel::ReadPedal(const AxisSpec& spec, int default_index, SDL_GamepadAx
   return std::clamp(pressed, 0.0f, 1.0f);
 }
 
-bool SDLWheel::RawButton(size_t slot) const {
-  const int number = button_map_.button[slot];
-  if (number < 0) {
-    return false;
-  }
+bool SDLWheel::RawButton(const ButtonRef& button) const {
   int buttons = 0;
-  SDL_Joystick* joystick = Device(button_map_.device[slot], nullptr, &buttons);
-  return joystick && number < buttons && SDL_GetJoystickButton(joystick, number);
+  SDL_Joystick* joystick = Device(button.device, nullptr, &buttons);
+  return joystick && button.number < buttons && SDL_GetJoystickButton(joystick, button.number);
+}
+
+bool SDLWheel::SlotHeld(size_t slot) const {
+  const std::vector<ButtonRef>& refs = button_map_[slot];
+  return std::any_of(refs.begin(), refs.end(),
+                     [this](const ButtonRef& button) { return RawButton(button); });
 }
 
 SDLWheel::Inputs SDLWheel::ReadInputs() const {
@@ -846,7 +865,7 @@ SDLWheel::Inputs SDLWheel::ReadInputs() const {
   }
 
   for (size_t slot = 0; slot < kSlotXButton.size(); ++slot) {
-    if (RawButton(slot))
+    if (SlotHeld(slot))
       inputs.xbuttons |= kSlotXButton[slot];
   }
   if (num_hats_ > 0) {
@@ -860,10 +879,11 @@ SDLWheel::Inputs SDLWheel::ReadInputs() const {
     if (hat & SDL_HAT_RIGHT)
       inputs.xbuttons |= X_INPUT_GAMEPAD_DPAD_RIGHT;
   }
-  inputs.shift_up = RawButton(kSlotShiftUp);
-  inputs.shift_down = RawButton(kSlotShiftDown);
+  inputs.shift_up = SlotHeld(kSlotShiftUp);
+  inputs.shift_down = SlotHeld(kSlotShiftDown);
+  // Two gears held at once: the lower one.
   for (size_t slot = kSlotGear1; slot <= kSlotGear6; ++slot) {
-    if (RawButton(slot)) {
+    if (SlotHeld(slot)) {
       inputs.gear = static_cast<uint8_t>(slot - kSlotGear1 + 1);
       break;
     }
@@ -943,13 +963,20 @@ void SDLWheel::LogInputs(const WheelState& state, const Inputs& inputs) {
         line += fmt::format(" {}", button);
     }
   }
+  std::string gear_by;  // the button (or buttons) that gave the gear
+  if (inputs.gear > 0) {
+    for (const ButtonRef& button : button_map_[kSlotGear1 + inputs.gear - 1]) {
+      if (RawButton(button))
+        gear_by += (gear_by.empty() ? " by button " : ", ") + ButtonText(button);
+    }
+  }
   line += fmt::format(
-      " -> steering {:+.2f} accelerator {:.2f} brake {:.2f} shift {} gear {} pad buttons {:04X}",
+      " -> steering {:+.2f} accelerator {:.2f} brake {:.2f} shift {} gear {}{} pad buttons {:04X}",
       state.steering, state.accelerator, state.brake,
       state.shift_up     ? "up"
       : state.shift_down ? "down"
                          : "-",
-      state.gear, inputs.xbuttons);
+      state.gear, gear_by, inputs.xbuttons);
   if (line == last_log_line_) {
     return;
   }
@@ -1003,11 +1030,27 @@ WheelAxisInfo SDLWheel::DescribeAxis(const AxisSpec& spec, int default_index, bo
   return info;
 }
 
+std::string SDLWheel::ButtonText(const ButtonRef& button) {
+  return (button.device ? DeviceKeyText(button.device) + "/" : std::string()) +
+         std::to_string(button.number);
+}
+
+std::string SDLWheel::HeldButtons() const {
+  std::string text;
+  if (buttons_automatic_ && gamepad_)
+    return text;
+  for (size_t slot = 0; slot < kSlotCount; ++slot) {
+    for (const ButtonRef& button : button_map_[slot]) {
+      if (RawButton(button))
+        text +=
+            fmt::format("{}{}:{}", text.empty() ? "" : " ", kButtonNames[slot], ButtonText(button));
+    }
+  }
+  return text;
+}
+
 std::string SDLWheel::EffectiveButtons() const {
-  std::array<int, kSlotCount> raw;
-  std::array<DeviceKey, kSlotCount> device;
-  raw.fill(-1);
-  device.fill(0);
+  ButtonMap map;
   if (buttons_automatic_ && gamepad_) {
     // SDL's gamepad mapping says which joystick button each named button is.
     static constexpr std::pair<SDL_GamepadButton, size_t> kMapped[] = {
@@ -1029,26 +1072,22 @@ std::string SDLWheel::EffectiveButtons() const {
       }
       for (const auto& [button, slot] : kMapped) {
         if (binding->output.button == button)
-          raw[slot] = binding->input.button;
+          map[slot] = {ButtonRef{binding->input.button, 0}};
       }
     }
     SDL_free(bindings);
     // The paddles of an Xbox wheel are its shoulder buttons (ReadInputs).
-    raw[kSlotShiftUp] = raw[kSlotRB];
-    raw[kSlotShiftDown] = raw[kSlotLB];
+    map[kSlotShiftUp] = map[kSlotRB];
+    map[kSlotShiftDown] = map[kSlotLB];
   } else {
-    raw = button_map_.button;
-    device = button_map_.device;
+    map = button_map_;
   }
   std::string text;
   for (size_t slot = 0; slot < kSlotCount; ++slot) {
-    if (raw[slot] < 0)
-      continue;
-    if (!text.empty())
-      text += ' ';
-    text +=
-        fmt::format("{}:{}{}", kButtonNames[slot],
-                    device[slot] ? DeviceKeyText(device[slot]) + "/" : std::string(), raw[slot]);
+    for (const ButtonRef& button : map[slot]) {
+      text +=
+          fmt::format("{}{}:{}", text.empty() ? "" : " ", kButtonNames[slot], ButtonText(button));
+    }
   }
   return text;
 }
@@ -1078,6 +1117,7 @@ bool SDLWheel::GetSetupInfo(WheelSetupInfo* out) {
   out->brake_axis = DescribeAxis(brake_spec_, auto_brake_, true);
   out->buttons_auto = buttons_automatic_;
   out->buttons_map = EffectiveButtons();
+  out->buttons_held = HeldButtons();
   const Inputs inputs = ReadInputs();
   for (size_t slot = 0; slot < kSlotXButton.size(); ++slot) {
     if (inputs.xbuttons & kSlotXButton[slot])
