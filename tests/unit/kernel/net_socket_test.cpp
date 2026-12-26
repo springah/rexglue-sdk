@@ -43,6 +43,7 @@ REX_FUNC(__imp__NetDll_WSAStartup);
 REX_FUNC(__imp__NetDll_socket);
 REX_FUNC(__imp__NetDll_closesocket);
 REX_FUNC(__imp__NetDll_bind);
+REX_FUNC(__imp__NetDll_ioctlsocket);
 REX_FUNC(__imp__NetDll_sendto);
 REX_FUNC(__imp__NetDll_recvfrom);
 REX_FUNC(__imp__NetDll_WSACreateEvent);
@@ -232,6 +233,26 @@ TEST_CASE("recvfrom gives the sender's address and port as the console does", "[
     std::array<uint8_t, 8> actual;
     std::memcpy(actual.data(), guest.host(guest.at(kSockaddr)), 8);
     CHECK(actual == expected);
+    guest.call(__imp__NetDll_closesocket, {1, s});
+  });
+}
+
+TEST_CASE("recvfrom that fails gives no sender", "[kernel][net]") {
+  RunAsGuest([](Guest& guest) {
+    const uint32_t s = guest.call(__imp__NetDll_socket, {1, 2, 2, 17});
+    REQUIRE(s != ~0u);
+    guest.put_sockaddr(guest.at(kSockaddr), FreePort());
+    REQUIRE(guest.call(__imp__NetDll_bind, {1, s, guest.at(kSockaddr), 16}) == 0);
+    guest.put32(guest.at(kLength), 1);
+    // FIONBIO: do not wait. Nothing is there.
+    REQUIRE(guest.call(__imp__NetDll_ioctlsocket, {1, s, 0x8004667E, guest.at(kLength)}) == 0);
+    std::memset(guest.host(guest.at(kSockaddr)), 0xEE, 16);
+    guest.put32(guest.at(kLength), 16);
+    CHECK(guest.call(__imp__NetDll_recvfrom, {1, s, guest.at(kData), 64, 0, guest.at(kSockaddr),
+                                              guest.at(kLength)}) == ~0u);
+    for (uint32_t i = 0; i < 16; i += 4) {
+      CHECK(guest.get32(guest.at(kSockaddr) + i) == 0);
+    }
     guest.call(__imp__NetDll_closesocket, {1, s});
   });
 }
