@@ -1057,9 +1057,9 @@ void SettingsDialog::OnDraw(ImGuiIO& io) {
   ImGui::SameLine();
   ImGui::TextDisabled("(%s)", config_path_.filename().string().c_str());
   if (!save_notice_.empty()) {
-    ImGui::TextColored(save_notice_is_error_ ? ImVec4(1.0f, 0.45f, 0.4f, 1.0f)
-                                             : ImVec4(0.55f, 0.9f, 0.55f, 1.0f),
-                       "%s", save_notice_.c_str());
+    ImGui::TextColored(
+        save_notice_is_error_ ? ImVec4(1.0f, 0.45f, 0.4f, 1.0f) : ImVec4(0.55f, 0.9f, 0.55f, 1.0f),
+        "%s", save_notice_.c_str());
   }
   if (!pending.empty()) {
     ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.3f, 1.0f),

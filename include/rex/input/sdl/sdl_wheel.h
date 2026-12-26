@@ -250,7 +250,7 @@ class SDLWheel {
     // Stopped on the device because it refused an update (or a start): no force
     // until it takes one again.
     bool halted = false;
-    bool sent_valid = false;   // `sent` is what the device (or the dry run) has
+    bool sent_valid = false;  // `sent` is what the device (or the dry run) has
     SDL_HapticEffect sent = {};
     uint64_t sent_ms = 0;
     uint64_t refused_ms = 0;  // when an update was last refused
@@ -351,7 +351,7 @@ class SDLWheel {
   bool ff_paused_ = false;          // the title's own pause (kFFDevicePause)
   bool ff_actuators_on_ = true;     // the title's kFFDeviceActuatorsOn / Off
   bool update_unknown_said_ = false;
-  FFSettings applied_settings_;     // the settings when the effects were last built
+  FFSettings applied_settings_;  // the settings when the effects were last built
   uint32_t ff_log_lines_ = 0;
   std::string haptic_why_not_;  // a wheel without force feedback: why, for a settings screen
   bool retired_reverse_said_ = false;
@@ -380,7 +380,7 @@ class SDLWheel {
     bool running = false;
     bool refused = false;  // the device would not make, change or start it
     uint64_t refused_ms = 0;
-    Sint16 sent = 0;       // the magnitude the device (or the dry run) has
+    Sint16 sent = 0;  // the magnitude the device (or the dry run) has
     uint64_t sent_ms = 0;
     bool said_playing = false;
     uint64_t said_ms = 0;

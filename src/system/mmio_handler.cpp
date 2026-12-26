@@ -440,7 +440,8 @@ bool MMIOHandler::ExceptionCallback(arch::Exception* ex) {
         if (++stuck_count >= kStuckAfter) {
           lock.unlock();
           REXLOG_ERROR(
-              "A thread is stuck: the instruction at {:016X} faulted {} times within a second on address "
+              "A thread is stuck: the instruction at {:016X} faulted {} times within a second on "
+              "address "
               "{:016X} ({}), which is not a watched page. The thread is stopped here so that it "
               "does not use a processor core for nothing; the program may hang. Please report "
               "this log.",

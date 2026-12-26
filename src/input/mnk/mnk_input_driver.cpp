@@ -355,8 +355,10 @@ X_RESULT MnkInputDriver::GetRawState(uint32_t user_index, X_INPUT_STATE* out_sta
     };
     out_state->packet_number = packet_number_;
     out_state->gamepad.buttons = ButtonsFromKeys(keys);
-    out_state->gamepad.left_trigger = IsBindPressed(keys, REXCVAR_GET(keybind_left_trigger)) ? 0xFF : 0;
-    out_state->gamepad.right_trigger = IsBindPressed(keys, REXCVAR_GET(keybind_right_trigger)) ? 0xFF : 0;
+    out_state->gamepad.left_trigger =
+        IsBindPressed(keys, REXCVAR_GET(keybind_left_trigger)) ? 0xFF : 0;
+    out_state->gamepad.right_trigger =
+        IsBindPressed(keys, REXCVAR_GET(keybind_right_trigger)) ? 0xFF : 0;
     out_state->gamepad.thumb_lx = clamp16(lx);
     out_state->gamepad.thumb_ly = clamp16(ly);
     out_state->gamepad.thumb_rx = clamp16(rx);

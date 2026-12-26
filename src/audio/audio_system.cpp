@@ -330,8 +330,7 @@ void AudioSystem::WorkerLoopPaced() {
         }
       }
     }
-    auto result =
-        rex::thread::WaitAny(wait_handles_, rex::countof(wait_handles_), true, timeout);
+    auto result = rex::thread::WaitAny(wait_handles_, rex::countof(wait_handles_), true, timeout);
     if (result.first == rex::thread::WaitResult::kFailed) {
       REXAPU_WARN("AudioWorker: WaitAny failed");
       continue;

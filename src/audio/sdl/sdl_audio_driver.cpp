@@ -210,7 +210,8 @@ void SDLAudioDriver::SubmitFrame(uint32_t frame_ptr) {
     if ((silent_frames_ != silent_frames_said_ || title_holes_ != title_holes_said_) &&
         silent_lines_ < 40 && now - silent_said_at_ >= std::chrono::seconds(1)) {
       // (Only an under-run counts towards the forty lines: the other line is debug.)
-      if (silent_frames_ == silent_frames_said_) --silent_lines_;
+      if (silent_frames_ == silent_frames_said_)
+        --silent_lines_;
       silent_new = silent_frames_ - silent_frames_said_;
       holes_new = title_holes_ - title_holes_said_;
       title_holes_said_ = title_holes_;
@@ -242,7 +243,8 @@ void SDLAudioDriver::SetPaused(bool paused) {
   std::unique_lock<std::mutex> guard(frames_mutex_);
   if (paused) {
     if (pause_state_ == PauseState::kRunning) {
-      REXAPU_INFO("Audio: paused; the {} frame(s) queued play out, then silence", frames_queued_.size());
+      REXAPU_INFO("Audio: paused; the {} frame(s) queued play out, then silence",
+                  frames_queued_.size());
       faded_out_ = false;
     }
     pause_state_ = PauseState::kPaused;

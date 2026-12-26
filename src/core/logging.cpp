@@ -238,9 +238,8 @@ class FileWriterSink final : public spdlog::sinks::sink {
     {
       InFileWriter guard;
       std::unique_lock lk(s_->mu);
-      s_->space_cv.wait(lk, [&] {
-        return s_->queue.size() < kFileWriterQueueLines || !s_->worker_running;
-      });
+      s_->space_cv.wait(
+          lk, [&] { return s_->queue.size() < kFileWriterQueueLines || !s_->worker_running; });
       if (!s_->worker_running) {
         // After Stop (shutdown): write here, as the synchronous sink did.
         lk.unlock();
@@ -295,8 +294,8 @@ class FileWriterSink final : public spdlog::sinks::sink {
     if (!s_->worker_running)
       return true;
     const uint64_t ticket = s_->queued;
-    return s_->done_cv.wait_for(
-        lk, timeout, [&] { return s_->flushed >= ticket || !s_->worker_running; });
+    return s_->done_cv.wait_for(lk, timeout,
+                                [&] { return s_->flushed >= ticket || !s_->worker_running; });
   }
 
   // Drain, then stop and join the worker. A worker that did not drain in time

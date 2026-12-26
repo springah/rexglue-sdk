@@ -1011,8 +1011,8 @@ std::chrono::milliseconds ComputeAlertableWaitTimeout(
   // Rounded UP to a whole millisecond: rounded down, the last fraction of a
   // millisecond before the deadline was a wait of nothing, repeated until the
   // deadline passed (a spin).
-  auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
-      deadline - std::chrono::steady_clock::now());
+  auto remaining =
+      std::chrono::ceil<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
   if (remaining <= std::chrono::milliseconds::zero()) {
     return std::chrono::milliseconds::zero();
   }

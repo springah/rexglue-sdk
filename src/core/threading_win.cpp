@@ -393,8 +393,8 @@ class Win32Timer : public Win32Handle<Timer> {
 
   std::mutex mutex_;
   std::function<void()> callback_;
-  int64_t period_100ns_ = 0;     // of a repeating timer with a routine; 0 otherwise
-  int64_t next_due_100ns_ = 0;   // its current due time, as a file time
+  int64_t period_100ns_ = 0;    // of a repeating timer with a routine; 0 otherwise
+  int64_t next_due_100ns_ = 0;  // its current due time, as a file time
 };
 
 std::unique_ptr<Timer> Timer::CreateManualResetTimer() {
