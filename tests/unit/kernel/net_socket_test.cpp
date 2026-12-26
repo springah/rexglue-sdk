@@ -6,6 +6,7 @@
  */
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -47,6 +48,8 @@ REX_FUNC(__imp__NetDll_recvfrom);
 REX_FUNC(__imp__NetDll_WSACreateEvent);
 REX_FUNC(__imp__NetDll_WSAGetLastError);
 REX_FUNC(__imp__NetDll_WSASendTo);
+REX_FUNC(__imp__NetDll_WSASetEvent);
+REX_FUNC(__imp__NetDll_WSAWaitForMultipleEvents);
 }
 
 namespace {
@@ -294,5 +297,33 @@ TEST_CASE("WSASendTo reports a send that fails and leaves the request alone", "[
     CHECK(guest.get32(guest.at(kBytes)) == 0xEEEEEEEE);
     CHECK(guest.get32(guest.at(kOverlapped) + 0) == 0xEEEEEEEE);
     guest.call(__imp__NetDll_closesocket, {1, s});
+  });
+}
+
+TEST_CASE("WSAWaitForMultipleEvents says which event, or that the time is up", "[kernel][net]") {
+  RunAsGuest([](Guest& guest) {
+    const uint32_t first = guest.call(__imp__NetDll_WSACreateEvent, {});
+    const uint32_t second = guest.call(__imp__NetDll_WSACreateEvent, {});
+    guest.put32(guest.at(kData) + 0, first);
+    guest.put32(guest.at(kData) + 4, second);
+    const auto wait = [&](uint32_t count, uint32_t all, uint32_t milliseconds) {
+      return guest.call(__imp__NetDll_WSAWaitForMultipleEvents,
+                        {count, guest.at(kData), all, milliseconds, 0});
+    };
+    constexpr uint32_t kTimeout = 0x102;
+    CHECK(wait(2, 0, 0) == kTimeout);
+    const auto start = std::chrono::steady_clock::now();
+    CHECK(wait(2, 0, 200) == kTimeout);
+    const auto waited = std::chrono::steady_clock::now() - start;
+    CHECK(waited >= std::chrono::milliseconds(150));
+    CHECK(waited < std::chrono::seconds(5));
+
+    guest.call(__imp__NetDll_WSASetEvent, {second});
+    CHECK(wait(2, 0, 200) == 1);         // any: the second one
+    CHECK(wait(2, 0, 0xFFFFFFFF) == 1);  // no limit
+    CHECK(wait(2, 1, 50) == kTimeout);   // all: the first is not set
+    guest.call(__imp__NetDll_WSASetEvent, {first});
+    CHECK(wait(2, 1, 50) == 0);
+    CHECK(wait(0, 0, 0) == ~0u);
   });
 }

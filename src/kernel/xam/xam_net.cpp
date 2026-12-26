@@ -404,17 +404,20 @@ u32 NetDll_WSASendTo_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XWSABUF> buf
 
 u32 NetDll_WSAWaitForMultipleEvents_entry(u32 num_events, mapped_u32 events, u32 wait_all,
                                           u32 timeout, u32 alertable) {
-  if (num_events > 64) {
+  if (!num_events || num_events > 64) {
     XThread::SetLastError(87);  // ERROR_INVALID_PARAMETER
     return ~0u;
   }
 
-  uint64_t timeout_wait = (uint64_t)timeout;
+  // Milliseconds here; 100 ns ticks below, negative for "from now".
+  uint64_t timeout_ticks = static_cast<uint64_t>(-static_cast<int64_t>(uint32_t(timeout)) * 10000);
 
   X_STATUS result = 0;
   do {
-    result = xboxkrnl::xeNtWaitForMultipleObjectsEx(num_events, events, wait_all, 1, alertable,
-                                                    timeout != -1 ? &timeout_wait : nullptr);
+    // The kernel's wait type is 0 for all of them and 1 for any.
+    result =
+        xboxkrnl::xeNtWaitForMultipleObjectsEx(num_events, events, wait_all ? 0 : 1, 1, alertable,
+                                               timeout != ~0u ? &timeout_ticks : nullptr);
   } while (result == X_STATUS_ALERTED);
 
   if (XFAILED(result)) {
@@ -422,7 +425,9 @@ u32 NetDll_WSAWaitForMultipleEvents_entry(u32 num_events, mapped_u32 events, u32
     XThread::SetLastError(error);
     return ~0u;
   }
-  return 0;
+  // The same numbers in Winsock: the index of the event, WSA_WAIT_IO_COMPLETION
+  // (0xC0) or WSA_WAIT_TIMEOUT (0x102).
+  return result;
 }
 
 u32 NetDll_WSACreateEvent_entry() {
