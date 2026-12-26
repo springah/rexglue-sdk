@@ -22,6 +22,7 @@
 #include <rex/runtime.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/thread_state.h>
+#include <rex/system/xevent.h>
 #include <rex/system/xmemory.h>
 #include <rex/system/xthread.h>
 
@@ -43,6 +44,9 @@ REX_FUNC(__imp__NetDll_closesocket);
 REX_FUNC(__imp__NetDll_bind);
 REX_FUNC(__imp__NetDll_sendto);
 REX_FUNC(__imp__NetDll_recvfrom);
+REX_FUNC(__imp__NetDll_WSACreateEvent);
+REX_FUNC(__imp__NetDll_WSAGetLastError);
+REX_FUNC(__imp__NetDll_WSASendTo);
 }
 
 namespace {
@@ -181,7 +185,15 @@ uint16_t FreePort() {
 }
 
 // Offsets in the guest page.
-constexpr uint32_t kSockaddr = 0x000, kData = 0x040, kLength = 0x0C0;
+constexpr uint32_t kSockaddr = 0x000, kData = 0x040, kLength = 0x0C0, kBuffers = 0x100,
+                   kBytes = 0x120, kOverlapped = 0x140;
+
+bool IsSignaled(uint32_t event) {
+  auto object =
+      rex::system::kernel_state()->object_table()->LookupObject<rex::system::XEvent>(event);
+  uint64_t now = 0;
+  return object && object->Wait(0, 0, 0, &now) == 0;
+}
 
 }  // namespace
 
@@ -217,6 +229,70 @@ TEST_CASE("recvfrom gives the sender's address and port as the console does", "[
     std::array<uint8_t, 8> actual;
     std::memcpy(actual.data(), guest.host(guest.at(kSockaddr)), 8);
     CHECK(actual == expected);
+    guest.call(__imp__NetDll_closesocket, {1, s});
+  });
+}
+
+TEST_CASE("WSASendTo completes an overlapped request", "[kernel][net]") {
+  RunAsGuest([](Guest& guest) {
+    Peer peer;
+    const uint32_t s = guest.call(__imp__NetDll_socket, {1, 2, 2, 17});
+    REQUIRE(s != ~0u);
+    const uint32_t event = guest.call(__imp__NetDll_WSACreateEvent, {});
+    REQUIRE_FALSE(IsSignaled(event));
+    guest.put_sockaddr(guest.at(kSockaddr), peer.port());
+    std::memcpy(guest.host(guest.at(kData)), "hello world", 11);
+    guest.put32(guest.at(kBuffers) + 0, 5);  // two buffers: "hello" and " world"
+    guest.put32(guest.at(kBuffers) + 4, guest.at(kData));
+    guest.put32(guest.at(kBuffers) + 8, 6);
+    guest.put32(guest.at(kBuffers) + 12, guest.at(kData) + 5);
+    std::memset(guest.host(guest.at(kOverlapped)), 0xEE, 16);
+    guest.put32(guest.at(kOverlapped) + 16, event);
+
+    CHECK(guest.call(__imp__NetDll_WSASendTo,
+                     {1, s, guest.at(kBuffers), 2, guest.at(kBytes), 0, guest.at(kSockaddr), 16,
+                      guest.at(kOverlapped), 0}) == 0);
+    CHECK(peer.receive() == "hello world");
+    CHECK(guest.get32(guest.at(kBytes)) == 11);
+    CHECK(guest.get32(guest.at(kOverlapped) + 0) == 0);   // no error
+    CHECK(guest.get32(guest.at(kOverlapped) + 4) == 11);  // bytes
+    CHECK(IsSignaled(event));
+
+    // Without an overlapped request only the byte count is written.
+    guest.put32(guest.at(kBytes), 0);
+    CHECK(guest.call(__imp__NetDll_WSASendTo, {1, s, guest.at(kBuffers), 1, guest.at(kBytes), 0,
+                                               guest.at(kSockaddr), 16, 0, 0}) == 0);
+    CHECK(peer.receive() == "hello");
+    CHECK(guest.get32(guest.at(kBytes)) == 5);
+    guest.call(__imp__NetDll_closesocket, {1, s});
+  });
+}
+
+TEST_CASE("WSASendTo reports a send that fails and leaves the request alone", "[kernel][net]") {
+  RunAsGuest([](Guest& guest) {
+    Peer peer;
+    constexpr uint32_t kTooLong = 70000;  // more than a datagram can hold
+    const uint32_t data = rex::system::kernel_state()->memory()->SystemHeapAlloc(kTooLong);
+    REQUIRE(data != 0);
+    const uint32_t s = guest.call(__imp__NetDll_socket, {1, 2, 2, 17});
+    REQUIRE(s != ~0u);
+    const uint32_t event = guest.call(__imp__NetDll_WSACreateEvent, {});
+    guest.put_sockaddr(guest.at(kSockaddr), peer.port());
+    guest.put32(guest.at(kBuffers) + 0, kTooLong);
+    guest.put32(guest.at(kBuffers) + 4, data);
+    guest.put32(guest.at(kBytes), 0xEEEEEEEE);
+    std::memset(guest.host(guest.at(kOverlapped)), 0xEE, 16);
+    guest.put32(guest.at(kOverlapped) + 16, event);
+
+    CHECK(guest.call(__imp__NetDll_WSASendTo,
+                     {1, s, guest.at(kBuffers), 1, guest.at(kBytes), 0, guest.at(kSockaddr), 16,
+                      guest.at(kOverlapped), 0}) == ~0u);
+#if REX_PLATFORM_WIN32
+    CHECK(guest.call(__imp__NetDll_WSAGetLastError, {}) == 10040);  // WSAEMSGSIZE
+#endif
+    CHECK_FALSE(IsSignaled(event));
+    CHECK(guest.get32(guest.at(kBytes)) == 0xEEEEEEEE);
+    CHECK(guest.get32(guest.at(kOverlapped) + 0) == 0xEEEEEEEE);
     guest.call(__imp__NetDll_closesocket, {1, s});
   });
 }

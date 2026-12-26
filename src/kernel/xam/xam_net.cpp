@@ -320,7 +320,6 @@ u32 NetDll_WSASendTo_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XWSABUF> buf
                            u32 num_buffers, mapped_u32 num_bytes_sent, u32 flags,
                            ppc_ptr_t<XSOCKADDR_IN> to_ptr, u32 to_len,
                            ppc_ptr_t<XWSAOVERLAPPED> overlapped, mapped_void completion_routine) {
-  assert(!overlapped);
   assert(!completion_routine);
 
   auto socket = REX_KERNEL_OBJECTS()->LookupObject<XSocket>(socket_handle);
@@ -373,10 +372,32 @@ u32 NetDll_WSASendTo_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XWSABUF> buf
   }
 
   N_XSOCKADDR_IN native_to(to_ptr);
-  socket->SendTo(combined_buffer_mem.data(), static_cast<uint32_t>(combined_buffer_size), flags,
-                 &native_to, to_len);
+  int ret = socket->SendTo(combined_buffer_mem.data(), static_cast<uint32_t>(combined_buffer_size),
+                           flags, &native_to, to_len);
+  if (ret == -1) {
+#if REX_PLATFORM_WIN32
+    XThread::SetLastError(WSAGetLastError());
+#else
+    XThread::SetLastError(0x0);
+#endif
+    return -1;
+  }
 
-  // TODO: Instantly complete overlapped
+  // The packet is with the host already, so the request is complete when this
+  // returns 0. Winsock sets the event then too.
+  if (num_bytes_sent) {
+    *num_bytes_sent = ret;
+  }
+  if (overlapped) {
+    overlapped->internal = 0;
+    overlapped->internal_high = ret;
+    if (overlapped->event_handle) {
+      auto ev = REX_KERNEL_OBJECTS()->LookupObject<XEvent>(overlapped->event_handle);
+      if (ev) {
+        ev->Set(0, false);
+      }
+    }
+  }
 
   return 0;
 }
