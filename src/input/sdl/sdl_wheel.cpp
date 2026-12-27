@@ -1462,6 +1462,10 @@ constexpr int kRumbleStep = 655;
 constexpr Uint16 kRumblePeriodMs = 40;  // 25 a second: a buzz, not a shove
 // After a refused update the effect is stopped; one try a second to go on.
 constexpr uint64_t kUpdateRefusedMs = 1000;
+// How often the device is asked whether an updated force still plays, and how
+// many answers "no" in a row are believed (a driver may always say no).
+constexpr uint64_t kAskPlayingMs = 1000;
+constexpr uint32_t kNotPlayingMost = 5;
 
 // SDL's DirectInput code turns a length into microseconds in 32 bits
 // (SDL_dinputhaptic.c, SDL_SYS_ToDIEFFECT: `length * 1000UL`). For
@@ -2402,6 +2406,8 @@ bool SDLWheel::FFUpdateEffect(const FFEffect& def) {
   const uint64_t now = SDL_GetTicks();
   if (!found->streamed || found->waiting || now - found->update_ms > kWatchMs) {
     found->fade_in_ms = now;
+    found->start_due = true;
+    found->not_playing = 0;
   }
   found->def = def;
   found->streamed = true;
@@ -2416,10 +2422,96 @@ bool SDLWheel::FFUpdateEffect(const FFEffect& def) {
   ++stream_.updates;
   stream_.low = std::min(stream_.low, def.magnitude);
   stream_.high = std::max(stream_.high, def.magnitude);
+  const uint64_t sent_before = found->sent_ms;
   SendUpdate(*found, true);
+  KeepUpdatedPlaying(*found);
+  if (EffectScale() > 0.0f) {
+    tally_.low = tally_.updates == 0 ? def.magnitude : std::min(tally_.low, def.magnitude);
+    tally_.high = tally_.updates == 0 ? def.magnitude : std::max(tally_.high, def.magnitude);
+    ++tally_.updates;
+    tally_.sent += found->sent_valid && found->sent_ms != sent_before ? 1 : 0;
+    if (found->sent_valid && found->sent.type == SDL_HAPTIC_CONSTANT) {
+      // PushLevel: a positive level is a push to the left, unless flipped.
+      const int level = found->sent.constant.level;
+      int& side =
+          (level > 0) != REXCVAR_GET(wheel_force_feedback_flip_push) ? tally_.left : tally_.right;
+      side = std::max(side, std::abs(level));
+    }
+  }
   StreamSay(*found);
   StreamSummary(false);
   return true;
+}
+
+// DirectInput takes an update of an effect that is not playing, keeps it and
+// answers with success: nothing is felt and nothing says so. An effect stops
+// playing behind the title's back when the device is taken by another program or
+// is lost for a moment, which SDL's polling of the joystick puts right without a
+// word, effects not included. A title that starts and stops its effects all the
+// time hardly notices. One that starts a single effect when the wheel is found
+// and from then on only updates it (SEGA Rally Online Arcade) would have no force
+// for the rest of the run. A T300RS owner's report fits that, tests felt and a
+// race dead, but his log could not show it: hence the question and the line.
+void SDLWheel::KeepUpdatedPlaying(Effect& effect) {
+  if (!haptic_ || effect.sdl_id < 0 || effect.halted || !effect.playing || !effect.sent_valid ||
+      effect.sent.constant.level == 0) {
+    return;  // the start waits for a force: one at a size of nothing is worth little
+  }
+  const uint64_t now = SDL_GetTicks();
+  bool stopped = false;
+  if (!effect.start_due) {
+    if (now - effect.asked_ms < kAskPlayingMs || effect.not_playing > kNotPlayingMost ||
+        !(haptic_features_ & SDL_HAPTIC_STATUS)) {
+      return;
+    }
+    effect.asked_ms = now;
+    if (SDL_GetHapticEffectStatus(haptic_, effect.sdl_id)) {
+      effect.not_playing = 0;
+      return;
+    }
+    stopped = true;
+    ++effect.not_playing;
+  }
+  // A start of an effect that does play begins its time anew and is not felt.
+  if (!SDL_RunHapticEffect(haptic_, effect.sdl_id, 1)) {
+    Refused(effect, true);
+    return;
+  }
+  effect.start_due = false;
+  effect.started_ms = now;
+  effect.asked_ms = now;
+  if (!stopped) {
+    return;
+  }
+  ++tally_.restarts;
+  if (effect.not_playing > kNotPlayingMost) {
+    if (FFSay(true)) {
+      REXLOG_WARN(
+          "wheel: force feedback effect {}: the wheel says each time that it is not playing; not "
+          "asked again until the force begins anew",
+          effect.def.id);
+    }
+  } else if (FFSay(true)) {
+    REXLOG_WARN(
+        "wheel: force feedback effect {} was not playing on the wheel any more, though nobody "
+        "stopped it: started again",
+        effect.def.id);
+  }
+}
+
+void SDLWheel::SayTally() {
+  if (tally_.updates > 0 && FFSay(true)) {
+    const auto percent = [](int level) { return static_cast<float>(level) / 327.67f; };
+    REXLOG_WARN(
+        "wheel: force feedback: the game's force while it was let through: {} updates, {} {}, "
+        "magnitude {:+} to {:+} of 127; strongest left {:.0f} %, right {:.0f} % of the wheel's "
+        "force (strength {} %, limit {} %); found stopped and started again {} times",
+        tally_.updates, tally_.sent, haptic_ ? "sent to the wheel" : "would be sent", tally_.low,
+        tally_.high, percent(tally_.left), percent(tally_.right),
+        REXCVAR_GET(wheel_force_feedback_strength), REXCVAR_GET(wheel_force_feedback_updated_limit),
+        tally_.restarts);
+  }
+  tally_ = Tally{};
 }
 
 void SDLWheel::SendUpdate(Effect& effect, bool may_reopen) {
@@ -2837,6 +2929,9 @@ void SDLWheel::SayRumble() {
 void SDLWheel::FFHold(bool held) {
   if (held == ff_held_) {
     return;
+  }
+  if (held) {
+    SayTally();
   }
   ff_held_ = held;
   // The same in-place update as a change of the game's gain (ApplyGain): the

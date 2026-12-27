@@ -1,0 +1,322 @@
+/**
+ * @file        tests/unit/input/sdl_wheel_force_test.cpp
+ * @brief       What a force-feedback wheel is sent, without one: the wheel code
+ *              itself, on SDL's virtual joystick, with a device behind SDL's
+ *              haptic calls that is made up here and a clock that does not run
+ *              by itself.
+ *
+ * The device does what DirectInput does: an effect that is not playing takes an
+ * update and answers with success, and nothing is felt.
+ *
+ * @license     BSD 3-Clause License
+ */
+
+#include <SDL3/SDL.h>
+
+#include <cmath>
+#include <cstdlib>
+#include <map>
+#include <vector>
+
+namespace made_up {
+
+struct Played {
+  SDL_HapticEffect effect = {};
+  bool playing = false;
+  int starts = 0;
+  int updates = 0;
+};
+std::map<int, Played> effects;
+int next_id = 0;
+uint64_t clock_ms = 1000;
+bool always_says_no = false;  // a driver whose status is of no use
+int asked = 0;
+
+SDL_Haptic* const kDevice = reinterpret_cast<SDL_Haptic*>(&next_id);
+
+Uint64 Ticks() {
+  return clock_ms;
+}
+bool IsHaptic(SDL_Joystick*) {
+  return true;
+}
+SDL_Haptic* Open(SDL_Joystick*) {
+  return kDevice;
+}
+void Close(SDL_Haptic*) {
+  effects.clear();
+}
+Uint32 Features(SDL_Haptic*) {
+  return SDL_HAPTIC_CONSTANT | SDL_HAPTIC_SPRING | SDL_HAPTIC_DAMPER | SDL_HAPTIC_INERTIA |
+         SDL_HAPTIC_FRICTION | SDL_HAPTIC_SINE | SDL_HAPTIC_GAIN | SDL_HAPTIC_STATUS;
+}
+int Room(SDL_Haptic*) {
+  return 128;
+}
+int Create(SDL_Haptic*, const SDL_HapticEffect* effect) {
+  effects[next_id].effect = *effect;
+  return next_id++;
+}
+bool Update(SDL_Haptic*, int id, const SDL_HapticEffect* effect) {
+  effects[id].effect = *effect;
+  ++effects[id].updates;
+  return true;
+}
+bool Run(SDL_Haptic*, int id, Uint32) {
+  effects[id].playing = true;
+  ++effects[id].starts;
+  return true;
+}
+bool Stop(SDL_Haptic*, int id) {
+  effects[id].playing = false;
+  return true;
+}
+void Destroy(SDL_Haptic*, int id) {
+  effects.erase(id);
+}
+bool Status(SDL_Haptic*, int id) {
+  ++asked;
+  return effects[id].playing && !always_says_no;
+}
+bool Gain(SDL_Haptic*, int) {
+  return true;
+}
+
+// What the hands feel of constant forces now: -100 to 100, + = the rim to the
+// left (a positive level, sdl_wheel.cpp, PushLevel).
+int Felt() {
+  int level = 0;
+  for (const auto& [id, played] : effects) {
+    if (played.playing && played.effect.type == SDL_HAPTIC_CONSTANT) {
+      level += played.effect.constant.level;
+    }
+  }
+  return static_cast<int>(std::lround(level / 327.67));
+}
+
+}  // namespace made_up
+
+#define SDL_GetTicks made_up::Ticks
+#define SDL_IsJoystickHaptic made_up::IsHaptic
+#define SDL_OpenHapticFromJoystick made_up::Open
+#define SDL_CloseHaptic made_up::Close
+#define SDL_GetHapticFeatures made_up::Features
+#define SDL_GetMaxHapticEffects made_up::Room
+#define SDL_CreateHapticEffect made_up::Create
+#define SDL_UpdateHapticEffect made_up::Update
+#define SDL_RunHapticEffect made_up::Run
+#define SDL_StopHapticEffect made_up::Stop
+#define SDL_DestroyHapticEffect made_up::Destroy
+#define SDL_GetHapticEffectStatus made_up::Status
+#define SDL_SetHapticGain made_up::Gain
+#define SDL_SetHapticAutocenter made_up::Gain
+#include "../../../src/input/sdl/sdl_wheel.cpp"
+
+#include <catch2/catch_test_macros.hpp>
+
+using rex::input::FFEffect;
+using rex::input::FFOperation;
+using rex::input::sdl::SDLWheel;
+
+namespace {
+
+// A wheel in use, with the settings a test changes back to what they are in a game.
+struct Rig {
+  SDLWheel wheel;
+  SDL_JoystickID id = 0;
+
+  Rig() {
+    SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+    REQUIRE(SDL_InitSubSystem(SDL_INIT_JOYSTICK | SDL_INIT_GAMEPAD));
+    made_up::effects.clear();
+    made_up::always_says_no = false;
+    made_up::asked = 0;
+    Set("wheel_force_feedback_strength", "100");
+    Set("wheel_force_feedback_updated_limit", "100");
+    Set("wheel_force_feedback_ignore_direction_flag", "false");
+    Set("wheel_force_feedback_flip_push", "false");
+    SDL_VirtualJoystickDesc desc;
+    SDL_INIT_INTERFACE(&desc);
+    desc.type = SDL_JOYSTICK_TYPE_WHEEL;
+    desc.vendor_id = 0x346E;
+    desc.product_id = 0x0004;
+    desc.naxes = 3;
+    desc.nbuttons = 14;
+    desc.name = "Made-up wheel";
+    id = SDL_AttachVirtualJoystick(&desc);
+    REQUIRE(id != 0);
+    REQUIRE(wheel.OnJoystickAdded(id));
+    REQUIRE(wheel.has_force_feedback());
+  }
+  ~Rig() {
+    wheel.OnJoystickRemoved(id);
+    SDL_DetachVirtualJoystick(id);
+  }
+  static void Set(const char* name, const char* value) {
+    REQUIRE(rex::cvar::SetFlagByName(name, value));
+  }
+
+  static FFEffect Push(int magnitude, uint32_t flags) {
+    FFEffect push;
+    push.id = 1;
+    push.type = rex::input::kFFEffectConstant;
+    push.flags = flags;
+    push.magnitude = magnitude;
+    return push;
+  }
+
+  // SEGA Rally Online Arcade: one constant force, made and started when the wheel
+  // is found; from then on a new magnitude (flags 0xC) at each 16 ms step.
+  void RallyConnects() {
+    Set("wheel_force_feedback_ignore_direction_flag", "true");
+    const FFEffect made = Push(0, 0x4);
+    const FFOperation start{1, rex::input::kFFOperationStart};
+    REQUIRE(wheel.FFSetEffects(&made, 1));
+    REQUIRE(wheel.FFOperate(&start, 1));
+  }
+  void RallySteps(int magnitude, int steps) {
+    for (int i = 0; i < steps; ++i) {
+      made_up::clock_ms += 16;
+      REQUIRE(wheel.FFUpdateEffect(Push(magnitude, 0xC)));
+      wheel.FFWatch();
+    }
+  }
+  static made_up::Played& TheEffect() {
+    REQUIRE(made_up::effects.size() == 1);
+    return made_up::effects.begin()->second;
+  }
+};
+
+constexpr int kSecond = 63;  // steps
+
+}  // namespace
+
+TEST_CASE("wheel: an updated force has the size and side the title asks for", "[wheel]") {
+  Rig rig;
+  rig.RallyConnects();
+  // Seen in races: -114 to 114 of 127; -95 is the first of a real player's race.
+  rig.RallySteps(-95, kSecond);
+  CHECK(made_up::Felt() == 75);
+  rig.RallySteps(114, kSecond);
+  CHECK(made_up::Felt() == -90);
+  rig.RallySteps(-114, kSecond);
+  CHECK(made_up::Felt() == 90);
+  rig.RallySteps(0, 1);
+  CHECK(made_up::Felt() == 0);
+
+  SECTION("at half strength") {
+    Rig::Set("wheel_force_feedback_strength", "50");
+    rig.RallySteps(-95, kSecond);
+    CHECK(made_up::Felt() == 37);
+  }
+  SECTION("no more than the limit, whatever the strength") {
+    Rig::Set("wheel_force_feedback_updated_limit", "25");
+    for (const char* strength : {"100", "400"}) {
+      Rig::Set("wheel_force_feedback_strength", strength);
+      rig.RallySteps(-95, kSecond);
+      CHECK(made_up::Felt() == 25);
+      rig.RallySteps(95, kSecond);
+      CHECK(made_up::Felt() == -25);
+    }
+  }
+  SECTION("the player's switch turns it around") {
+    Rig::Set("wheel_force_feedback_flip_push", "true");
+    rig.RallySteps(-95, kSecond);
+    CHECK(made_up::Felt() == -75);
+  }
+}
+
+TEST_CASE("wheel: an updated force that was stopped behind the title's back comes back",
+          "[wheel]") {
+  Rig rig;
+  rig.RallyConnects();
+
+  SECTION("before the race") {
+    Rig::TheEffect().playing = false;  // in the menus, long after the title's one start
+    made_up::clock_ms += 60000;
+    rig.RallySteps(-95, kSecond);
+    CHECK(made_up::Felt() == 75);
+  }
+  SECTION("in the race, within a second or so") {
+    rig.RallySteps(-95, 2 * kSecond);
+    Rig::TheEffect().playing = false;
+    CHECK(made_up::Felt() == 0);
+    rig.RallySteps(-95, kSecond + 2);
+    CHECK(made_up::Felt() == 75);
+  }
+  SECTION("while the app holds the title still") {
+    rig.RallySteps(-95, kSecond);
+    rig.wheel.FFHold(true);
+    CHECK(made_up::Felt() == 0);
+    Rig::TheEffect().playing = false;
+    made_up::clock_ms += 5000;
+    rig.wheel.FFHold(false);
+    CHECK(made_up::Felt() == 0);
+    rig.RallySteps(95, kSecond);
+    CHECK(made_up::Felt() == -75);
+  }
+}
+
+TEST_CASE("wheel: a force that plays is left alone", "[wheel]") {
+  Rig rig;
+  rig.RallyConnects();
+  rig.RallySteps(-95, kSecond);
+  const int starts = Rig::TheEffect().starts;
+  rig.RallySteps(-60, 20 * kSecond);
+  CHECK(Rig::TheEffect().starts == starts);
+  CHECK(made_up::asked <= 22);  // once a second
+
+  SECTION("a driver that always says no is not believed for ever") {
+    made_up::always_says_no = true;
+    rig.RallySteps(-60, 30 * kSecond);
+    CHECK(Rig::TheEffect().starts <= starts + 6);
+    CHECK(made_up::Felt() == 47);
+  }
+  SECTION("a title that stops its force has it stopped") {
+    const FFOperation stop{1, rex::input::kFFOperationStop};
+    REQUIRE(rig.wheel.FFOperate(&stop, 1));
+    rig.RallySteps(-95, 3 * kSecond);
+    CHECK(made_up::Felt() == 0);
+    CHECK(Rig::TheEffect().starts == starts);
+  }
+  SECTION("no force once the updates stop") {
+    for (int i = 0; i < 40; ++i) {
+      made_up::clock_ms += 16;
+      rig.wheel.FFWatch();
+    }
+    CHECK(made_up::Felt() == 0);
+  }
+}
+
+// Daytona USA: a push each way, a spring, a damper, made once, then started and
+// stopped; no updates.
+TEST_CASE("wheel: a title that starts and stops its effects is sent what it was sent before",
+          "[wheel]") {
+  Rig rig;
+  FFEffect made[3];
+  made[0] = Rig::Push(127, 0x4);
+  made[1] = Rig::Push(127, 0x4 | rex::input::kFFEffectFlagReversed);
+  made[1].id = 2;
+  made[2].id = 4;
+  made[2].type = rex::input::kFFEffectSpring;
+  made[2].positive_coefficient = made[2].negative_coefficient = 127;
+  made[2].positive_saturation = made[2].negative_saturation = 255;
+  REQUIRE(rig.wheel.FFSetEffects(made, 3));
+  // The limit for updated forces is not for these.
+  Rig::Set("wheel_force_feedback_updated_limit", "25");
+  const FFOperation go[] = {{4, rex::input::kFFOperationStart}, {1, rex::input::kFFOperationStart}};
+  REQUIRE(rig.wheel.FFOperate(go, 2));
+  CHECK(made_up::Felt() == -100);
+  const FFOperation other[] = {{1, rex::input::kFFOperationStop},
+                               {2, rex::input::kFFOperationStart}};
+  REQUIRE(rig.wheel.FFOperate(other, 2));
+  CHECK(made_up::Felt() == 100);
+  for (int i = 0; i < 10 * kSecond; ++i) {
+    made_up::clock_ms += 16;
+    rig.wheel.FFWatch();
+  }
+  CHECK(made_up::Felt() == 100);
+  CHECK(made_up::asked == 0);
+  for (const auto& [id, played] : made_up::effects)
+    CHECK(played.starts <= 1);
+}

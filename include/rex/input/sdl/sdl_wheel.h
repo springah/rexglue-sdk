@@ -254,6 +254,10 @@ class SDLWheel {
     SDL_HapticEffect sent = {};
     uint64_t sent_ms = 0;
     uint64_t refused_ms = 0;  // when an update was last refused
+    // streamed: see KeepUpdatedPlaying.
+    bool start_due = false;    // it began from no force: started with its next one
+    uint64_t asked_ms = 0;     // when the device was last asked whether it plays
+    uint32_t not_playing = 0;  // answers "no" in a row
   };
   // The settings besides the strength that go into the effects (or leave one
   // out); a change updates them in place.
@@ -320,6 +324,12 @@ class SDLWheel {
   // An effect's present value to the device, if the rate limit allows it now
   // (else at the next update or look at the wheel).
   void SendUpdate(Effect& effect, bool may_reopen);
+  // After an update: an updated force that begins from none is started once
+  // more, and one that should be felt is started again if the device says that
+  // it is not playing.
+  void KeepUpdatedPlaying(Effect& effect);
+  // What a race's force came to, in any log: when it is held off.
+  void SayTally();
   // The device refused the effect an update or a start: stopped, then one
   // reopening if allowed.
   void Refused(Effect& effect, bool may_reopen);
@@ -371,6 +381,14 @@ class SDLWheel {
     uint32_t lines = 0;
   };
   Stream stream_;
+  // The same since the force was last let through (SayTally).
+  struct Tally {
+    uint32_t updates = 0, sent = 0;
+    int low = 0, high = 0;    // the title's magnitudes
+    int left = 0, right = 0;  // strongest level sent each way, 0..32767
+    uint32_t restarts = 0;    // the device said that it was not playing
+  };
+  Tally tally_;
 
   // The rumble effect: made on the device the first time there is something to
   // play. `level` is what the title asked for, 0..1.

@@ -84,3 +84,17 @@ catch_discover_tests(unit_tests
         LABELS "unit"
         TIMEOUT 60
 )
+
+# The wheel's forces, on a made-up device. A program of its own: the test takes
+# in sdl_wheel.cpp whole, with SDL's haptic calls and clock replaced, and so
+# links rexcore itself and no runtime that has a second copy of both.
+add_executable(wheel_force_tests input/sdl_wheel_force_test.cpp)
+target_include_directories(wheel_force_tests PRIVATE ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(wheel_force_tests PRIVATE rexcore SDL3::SDL3 Catch2::Catch2WithMain
+    $<$<BOOL:${WIN32}>:ws2_32>)
+catch_discover_tests(wheel_force_tests
+    TEST_PREFIX "unit."
+    PROPERTIES
+        LABELS "unit"
+        TIMEOUT 60
+)
