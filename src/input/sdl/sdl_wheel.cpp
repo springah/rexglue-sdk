@@ -1522,6 +1522,7 @@ std::string FeatureList(uint32_t features) {
       {SDL_HAPTIC_CUSTOM, "custom"},
       {SDL_HAPTIC_GAIN, "gain"},
       {SDL_HAPTIC_AUTOCENTER, "autocenter"},
+      {SDL_HAPTIC_STATUS, "status"},
   };
   std::string out;
   for (const auto& [bit, name] : kNames) {
