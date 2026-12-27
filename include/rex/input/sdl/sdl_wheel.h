@@ -255,9 +255,10 @@ class SDLWheel {
     uint64_t sent_ms = 0;
     uint64_t refused_ms = 0;  // when an update was last refused
     // streamed: see KeepUpdatedPlaying.
-    bool start_due = false;    // it began from no force: started with its next one
-    uint64_t asked_ms = 0;     // when the device was last asked whether it plays
-    uint32_t not_playing = 0;  // answers "no" in a row
+    bool start_due = false;  // it began from no force: started with its next one
+    uint64_t ask_ms = 0;     // when the device is asked next whether it plays
+    bool said_no = false;    // it said no, and is asked once more
+    uint32_t repairs = 0;    // started again, with no "yes" since
   };
   // The settings besides the strength that go into the effects (or leave one
   // out); a change updates them in place.
@@ -386,12 +387,12 @@ class SDLWheel {
     uint32_t updates = 0, sent = 0;
     int low = 0, high = 0;    // the title's magnitudes
     int left = 0, right = 0;  // strongest level sent each way, 0..32767
-    uint32_t restarts = 0;    // the device said that it was not playing, and was believed
+    uint32_t restarts = 0;    // the device said that it was not playing
   };
   Tally tally_;
-  // What the device's answers whether an effect plays are worth.
-  bool status_said_yes_ = false;  // it has said so of one that does
-  bool status_useless_ = false;   // it says no right after a start
+  // The device has said of an effect that it plays: only then is its "no" worth
+  // anything.
+  bool status_said_yes_ = false;
 
   // The rumble effect: made on the device the first time there is something to
   // play. `level` is what the title asked for, 0..1.

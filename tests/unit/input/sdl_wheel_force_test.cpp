@@ -30,6 +30,8 @@ std::map<int, Played> effects;
 int next_id = 0;
 uint64_t clock_ms = 1000;
 bool always_says_no = false;  // a driver whose status is of no use
+int wrong_every = 0;          // one that says no by mistake at every n-th question
+bool starts_do_nothing = false;
 int asked = 0;
 
 SDL_Haptic* const kDevice = reinterpret_cast<SDL_Haptic*>(&next_id);
@@ -63,7 +65,7 @@ bool Update(SDL_Haptic*, int id, const SDL_HapticEffect* effect) {
   return true;
 }
 bool Run(SDL_Haptic*, int id, Uint32) {
-  effects[id].playing = true;
+  effects[id].playing = effects[id].playing || !starts_do_nothing;
   ++effects[id].starts;
   return true;
 }
@@ -76,7 +78,7 @@ void Destroy(SDL_Haptic*, int id) {
 }
 bool Status(SDL_Haptic*, int id) {
   ++asked;
-  return effects[id].playing && !always_says_no;
+  return effects[id].playing && !always_says_no && (wrong_every == 0 || asked % wrong_every != 0);
 }
 bool Gain(SDL_Haptic*, int) {
   return true;
@@ -130,6 +132,8 @@ struct Rig {
     REQUIRE(SDL_InitSubSystem(SDL_INIT_JOYSTICK | SDL_INIT_GAMEPAD));
     made_up::effects.clear();
     made_up::always_says_no = false;
+    made_up::wrong_every = 0;
+    made_up::starts_do_nothing = false;
     made_up::asked = 0;
     Set("wheel_force_feedback_strength", "100");
     Set("wheel_force_feedback_updated_limit", "100");
@@ -257,6 +261,41 @@ TEST_CASE("wheel: an updated force that was stopped behind the title's back come
       CHECK(half >= 20);
     }
   }
+  SECTION("also after a time in which starts did nothing") {
+    rig.RallySteps(-95, 5 * kSecond);
+    made_up::starts_do_nothing = true;
+    Rig::TheEffect().playing = false;
+    rig.RallySteps(-95, 20 * kSecond);
+    CHECK(made_up::Felt() == 0);
+    made_up::starts_do_nothing = false;
+    SECTION("without a pause") {
+      rig.RallySteps(-95, 13 * kSecond);
+      CHECK(made_up::Felt() == 75);
+    }
+    rig.wheel.FFHold(true);
+    rig.wheel.FFHold(false);
+    rig.RallySteps(-95, 2 * kSecond);
+    CHECK(made_up::Felt() == 75);
+    Rig::TheEffect().playing = false;
+    rig.RallySteps(-95, 3 * kSecond);
+    CHECK(made_up::Felt() == 75);
+  }
+  SECTION("however often and whenever it happens") {
+    std::srand(7);
+    for (int run = 0; run < 60; ++run) {
+      // Two seconds, in which the wheel is found to say that it plays.
+      rig.RallySteps(-95, 2 * kSecond);
+      for (int i = 0; i < 20 * kSecond; ++i) {
+        if (std::rand() % 40 == 0) {
+          Rig::TheEffect().playing = false;
+        }
+        rig.RallySteps(std::rand() % 229 - 114, 1);
+        REQUIRE(std::abs(made_up::Felt()) <= 90);
+      }
+      rig.RallySteps(-95, 13 * kSecond);  // and no pause
+      REQUIRE(made_up::Felt() == 75);
+    }
+  }
   SECTION("while the app holds the title still") {
     rig.RallySteps(-95, kSecond);
     rig.wheel.FFHold(true);
@@ -279,20 +318,16 @@ TEST_CASE("wheel: a force that plays is left alone", "[wheel]") {
   CHECK(Rig::TheEffect().starts == starts);
   CHECK(made_up::asked <= 22);  // once a second
 
-  SECTION("a driver that always says no is not believed for ever") {
+  SECTION("a driver that says no from now on is not believed for ever") {
     made_up::always_says_no = true;
     rig.RallySteps(-60, 30 * kSecond);
-    CHECK(Rig::TheEffect().starts <= starts + 6);
-    CHECK(made_up::Felt() == 47);
+    CHECK(Rig::TheEffect().starts <= starts + 3 + 3);  // three, then one in ten seconds
   }
-  SECTION("nor is one that has never said yes: one short dip, and no more in later races") {
+  SECTION("one that has never said yes changes nothing") {
     Rig other;
     made_up::always_says_no = true;
     other.RallyConnects();
-    other.RallySteps(-60, 5 * kSecond);
-    for (int race = 0; race < 2; ++race) {
-      other.wheel.FFHold(true);
-      other.wheel.FFHold(false);
+    for (int race = 0; race < 3; ++race) {
       other.RallySteps(-60, kSecond);
       int least = 100;
       for (int i = 0; i < 10 * kSecond; ++i) {
@@ -300,7 +335,19 @@ TEST_CASE("wheel: a force that plays is left alone", "[wheel]") {
         least = std::min(least, made_up::Felt());
       }
       CHECK(least == 47);
+      other.wheel.FFHold(true);
+      other.wheel.FFHold(false);
     }
+  }
+  SECTION("nor does one that is wrong now and then") {
+    for (const int every : {2, 3, 7}) {
+      made_up::wrong_every = every;
+      for (int i = 0; i < 60 * kSecond; ++i) {
+        rig.RallySteps(-60, 1);
+        REQUIRE(made_up::Felt() == 47);
+      }
+    }
+    CHECK(Rig::TheEffect().starts == starts);
   }
   SECTION("a title that stops its force has it stopped") {
     const FFOperation stop{1, rex::input::kFFOperationStop};

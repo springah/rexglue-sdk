@@ -1462,11 +1462,15 @@ constexpr int kRumbleStep = 655;
 constexpr Uint16 kRumblePeriodMs = 40;  // 25 a second: a buzz, not a shove
 // After a refused update the effect is stopped; one try a second to go on.
 constexpr uint64_t kUpdateRefusedMs = 1000;
-// How often the device is asked whether an updated force still plays, and how
-// many answers "no" in a row are believed: of a device that has said yes before.
-// Of one that never has, a single one: its driver may always say no.
+// When the device is asked whether an updated force still plays: soon after its
+// start, then once a second, and a "no" is asked about once more. It is started
+// again at once, but with no "yes" in between only so many times in a row, then
+// once in a while.
+constexpr uint64_t kAskAfterStartMs = 300;
 constexpr uint64_t kAskPlayingMs = 1000;
-constexpr uint32_t kNotPlayingMost = 5;
+constexpr uint64_t kAskOnceMoreMs = 100;
+constexpr uint32_t kRepairsInARow = 3;
+constexpr uint64_t kRepairRestMs = 10000;
 
 // SDL's DirectInput code turns a length into microseconds in 32 bits
 // (SDL_dinputhaptic.c, SDL_SYS_ToDIEFFECT: `length * 1000UL`). For
@@ -1800,7 +1804,7 @@ void SDLWheel::CloseHaptic() {
     effect.playing = false;
   }
   haptic_features_ = 0;
-  status_said_yes_ = status_useless_ = false;
+  status_said_yes_ = false;
   device_gain_percent_ = -1;
 }
 
@@ -2409,7 +2413,7 @@ bool SDLWheel::FFUpdateEffect(const FFEffect& def) {
   if (!found->streamed || found->waiting || now - found->update_ms > kWatchMs) {
     found->fade_in_ms = now;
     found->start_due = true;
-    found->not_playing = 0;
+    found->repairs = 0;
   }
   found->def = def;
   found->streamed = true;
@@ -2468,28 +2472,35 @@ void SDLWheel::KeepUpdatedPlaying(Effect& effect) {
     }
     effect.start_due = false;
     effect.started_ms = now;
-    effect.asked_ms = now;
+    effect.ask_ms = now + kAskAfterStartMs;
+    effect.said_no = false;
     return;
   }
-  if (now - effect.asked_ms < kAskPlayingMs || status_useless_ ||
-      !(haptic_features_ & SDL_HAPTIC_STATUS)) {
+  if (now < effect.ask_ms || !(haptic_features_ & SDL_HAPTIC_STATUS)) {
     return;
   }
-  effect.asked_ms = now;
+  effect.ask_ms = now + kAskPlayingMs;
   if (SDL_GetHapticEffectStatus(haptic_, effect.sdl_id)) {
     status_said_yes_ = true;
-    effect.not_playing = 0;
+    effect.said_no = false;
+    effect.repairs = 0;
     return;
   }
-  if (++effect.not_playing > (status_said_yes_ ? kNotPlayingMost : 1)) {
-    status_useless_ = true;
-    if (FFSay(true)) {
-      REXLOG_WARN(
-          "wheel: force feedback: this wheel says that a force is not playing right after its "
-          "start, every time: its answer is not used any more");
-    }
+  // A driver may always say no, or now and then by mistake, and a start again
+  // costs a force that does play a dip. So nothing is done on the word of a wheel
+  // that has never said yes, and one "no" is asked about once more first.
+  if (!status_said_yes_) {
     return;
   }
+  if (!std::exchange(effect.said_no, true)) {
+    effect.ask_ms = now + kAskOnceMoreMs;
+    return;
+  }
+  effect.said_no = false;
+  if (effect.repairs >= kRepairsInARow && now - effect.started_ms < kRepairRestMs) {
+    return;  // the starts seem of no use: one now and then
+  }
+  ++effect.repairs;
   ++tally_.restarts;
   if (FFSay(true)) {
     REXLOG_WARN(
@@ -2515,11 +2526,9 @@ void SDLWheel::SayTally() {
         tally_.updates, tally_.sent, haptic_ ? "sent to the wheel" : "would be sent", tally_.low,
         tally_.high, percent(tally_.left), percent(tally_.right),
         REXCVAR_GET(wheel_force_feedback_strength), REXCVAR_GET(wheel_force_feedback_updated_limit),
-        status_useless_
-            ? std::string("whether the wheel dropped it is not known: it always says no")
-        : status_said_yes_ || tally_.restarts > 0
+        status_said_yes_
             ? fmt::format("dropped by the wheel and started again {} times", tally_.restarts)
-            : std::string("the wheel was not asked whether it played"));
+            : std::string("the wheel never said that it plays, so a drop would not be seen"));
   }
   tally_ = Tally{};
 }
