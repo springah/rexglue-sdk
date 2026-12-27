@@ -13,15 +13,18 @@
 #include <initializer_list>
 #include <memory>
 #include <string>
+#include <thread>
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <rex/cvar.h>
 #include <rex/logging.h>
 #include <rex/net/socket.h>
 #include <rex/platform.h>
 #include <rex/ppc/context.h>
 #include <rex/runtime.h>
 #include <rex/system/kernel_state.h>
+#include <rex/system/lan.h>
 #include <rex/system/thread_state.h>
 #include <rex/system/xevent.h>
 #include <rex/system/xmemory.h>
@@ -45,6 +48,7 @@ REX_FUNC(__imp__NetDll_closesocket);
 REX_FUNC(__imp__NetDll_bind);
 REX_FUNC(__imp__NetDll_ioctlsocket);
 REX_FUNC(__imp__NetDll_sendto);
+REX_FUNC(__imp__NetDll_setsockopt);
 REX_FUNC(__imp__NetDll_recvfrom);
 REX_FUNC(__imp__NetDll_WSACreateEvent);
 REX_FUNC(__imp__NetDll_WSAGetLastError);
@@ -346,5 +350,104 @@ TEST_CASE("WSAWaitForMultipleEvents says which event, or that the time is up", "
     guest.call(__imp__NetDll_WSASetEvent, {first});
     CHECK(wait(2, 1, 50) == 0);
     CHECK(wait(0, 0, 0) == ~0u);
+  });
+}
+
+namespace {
+
+// Two machines in one process: a socket keeps the settings it was opened with.
+void BeMachine(const char* address, const char* peer) {
+  rex::cvar::SetFlagByName("net_lan", "true");
+  rex::cvar::SetFlagByName("net_lan_address", address);
+  rex::cvar::SetFlagByName("net_lan_peers", peer);
+  rex::system::lan::Refresh();
+}
+struct NoLan {
+  ~NoLan() {
+    rex::cvar::SetFlagByName("net_lan", "false");
+    rex::system::lan::SetBuild({});
+    rex::system::lan::Refresh();
+    rex::system::lan::TakeOtherVersion();
+  }
+};
+
+}  // namespace
+
+TEST_CASE("net_lan: two machines reach each other at the title's own ports", "[kernel][net]") {
+  RunAsGuest([](Guest& guest) {
+    NoLan after;
+    namespace lan = rex::system::lan;
+    const auto open = [&](uint16_t port) {
+      const uint32_t s = guest.call(__imp__NetDll_socket, {1, 2, 2, 254});  // VDP, as titles do
+      REQUIRE(s != ~0u);
+      guest.put_sockaddr(guest.at(kSockaddr), port);
+      std::memset(guest.host(guest.at(kSockaddr) + 4), 0, 4);  // any address
+      REQUIRE(guest.call(__imp__NetDll_bind, {1, s, guest.at(kSockaddr), 16}) == 0);
+      guest.put32(guest.at(kLength), 1);
+      REQUIRE(guest.call(__imp__NetDll_ioctlsocket, {1, s, 0x8004667E, guest.at(kLength)}) == 0);
+      return s;
+    };
+    const auto send = [&](uint32_t s, uint32_t address, const std::string& text) {
+      guest.put_sockaddr(guest.at(kSockaddr), 1002);
+      guest.put32(guest.at(kSockaddr) + 4, address);
+      std::memcpy(guest.host(guest.at(kData)), text.data(), text.size());
+      return guest.call(__imp__NetDll_sendto,
+                        {1, s, guest.at(kData), uint32_t(text.size()), 0, guest.at(kSockaddr), 16});
+    };
+    // What the title gets within half a second, and from where.
+    const auto receive = [&](uint32_t s, uint32_t room = 64) -> std::string {
+      for (int i = 0; i < 50; ++i) {
+        guest.put32(guest.at(kLength), 16);
+        const uint32_t size =
+            guest.call(__imp__NetDll_recvfrom,
+                       {1, s, guest.at(kData), room, 0, guest.at(kSockaddr), guest.at(kLength)});
+        if (size != ~0u) {
+          return std::string(reinterpret_cast<char*>(guest.host(guest.at(kData))), size);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      }
+      return "nothing";
+    };
+
+    lan::SetBuild({0x12345678, 1000000});
+    BeMachine("127.0.0.2", "127.0.0.3");
+    const uint32_t one = open(1002);
+    BeMachine("127.0.0.3", "127.0.0.2");
+    const uint32_t two = open(1002);
+    guest.host(guest.at(kData))[0] = 1;  // SO_BROADCAST with one byte, the console's numbers
+    CHECK(guest.call(__imp__NetDll_setsockopt, {1, one, 0xFFFF, 0x20, guest.at(kData), 1}) == 0);
+
+    CHECK(send(one, 0xFFFFFFFF, "anybody?") == 8);
+    CHECK(receive(two) == "anybody?");
+    CHECK(guest.get32(guest.at(kSockaddr)) == (0x00020000u | 1002));
+    CHECK(guest.get32(guest.at(kSockaddr) + 4) == 0x7F000002);
+    CHECK(send(two, 0x7F000002, "here") == 4);
+    CHECK(receive(one) == "here");
+
+    // Outside the home: as if the network had lost it.
+    CHECK(send(one, 0x08080808, "hello") == 5);
+
+    // Longer than the title's buffer: dropped, and the next one comes.
+    CHECK(send(one, 0x7F000003, "much too long") == 13);
+    CHECK(send(one, 0x7F000003, "short") == 5);
+    CHECK(receive(two, 8) == "short");
+
+    // Another version: neither gets the other's packets, and both learn it.
+    lan::SetBuild({0x12345678, 1000001});
+    CHECK(send(one, 0x7F000003, "newer") == 5);
+    lan::SetBuild({0x12345678, 1000000});
+    CHECK(receive(two) == "nothing");
+    auto other = lan::TakeOtherVersion();
+    REQUIRE(other);
+    CHECK(other->version == 1000001);
+    lan::SetBuild({0x12345678, 1000001});
+    CHECK(receive(one) == "nothing");
+    other = lan::TakeOtherVersion();
+    REQUIRE(other);
+    CHECK(other->version == 1000000);
+    CHECK(other->address == 0x7F000003);
+
+    guest.call(__imp__NetDll_closesocket, {1, one});
+    guest.call(__imp__NetDll_closesocket, {1, two});
   });
 }

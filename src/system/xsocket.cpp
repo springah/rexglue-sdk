@@ -9,12 +9,17 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <algorithm>
+#include <cerrno>
 #include <cstring>
+#include <vector>
 
 #include <rex/cvar.h>
+#include <rex/logging.h>
 #include <rex/kernel/xam/module.h>
 #include <rex/platform.h>
 #include <rex/system/kernel_state.h>
+#include <rex/system/lan.h>
 #include <rex/system/xsocket.h>
 // #include <rex/system/xnet.h>
 
@@ -64,10 +69,18 @@ X_STATUS XSocket::Initialize(AddressFamily af, Type type, Protocol proto) {
     return X_STATUS_UNSUCCESSFUL;
   }
 
+  if (type == Type::X_SOCK_DGRAM) {
+    lan_ = lan::Current();
+  }
+
   return X_STATUS_SUCCESS;
 }
 
 X_STATUS XSocket::Close() {
+  if (lan_broadcast_handle_ != uint64_t(-1)) {
+    rex::net::socket_close(lan_broadcast_handle_);
+    lan_broadcast_handle_ = -1;
+  }
   int ret = rex::net::socket_close(native_handle_);
   if (ret != 0) {
     return X_STATUS_UNSUCCESSFUL;
@@ -80,6 +93,20 @@ X_STATUS XSocket::SetOption(uint32_t level, uint32_t optname, void* optval_ptr, 
   if (level == 0xFFFF && (optname == 0x5801 || optname == 0x5802)) {
     // Disable socket encryption
     secure_ = false;
+    return X_STATUS_SUCCESS;
+  }
+
+  if (lan_ && level == 0xFFFF && optname == 0x0020) {
+    // SO_BROADCAST. Titles pass one byte; the host wants an int, and its own numbers
+    // for the level and the option.
+    int on = 0;
+    for (uint32_t i = 0; i < std::min<uint32_t>(optlen, 4); ++i) {
+      on |= static_cast<uint8_t*>(optval_ptr)[i];
+    }
+    if (setsockopt(native_handle_, SOL_SOCKET, SO_BROADCAST, (char*)&on, sizeof(on)) < 0) {
+      return X_STATUS_UNSUCCESSFUL;
+    }
+    broadcast_socket_ = on != 0;
     return X_STATUS_SUCCESS;
   }
 
@@ -117,6 +144,10 @@ X_STATUS XSocket::Connect(N_XSOCKADDR* name, int name_len) {
 }
 
 X_STATUS XSocket::Bind(N_XSOCKADDR_IN* name, int name_len) {
+  if (lan_) {
+    return LanBind(name->sin_port);
+  }
+
   sockaddr* bind_addr = (sockaddr*)name;
   int bind_len = name_len;
 
@@ -247,6 +278,22 @@ int XSocket::RecvFrom(uint8_t* buf, uint32_t buf_len, uint32_t flags, N_XSOCKADD
   }
   */
 
+  if (lan_) {
+    uint32_t address = 0;
+    uint16_t port = 0;
+    const int size = LanRecvFrom(buf, buf_len, &address, &port);
+    if (from) {
+      from->sin_family = size >= 0 ? X_AF_INET : 0;
+      from->sin_addr = address;
+      from->sin_port = port;
+      std::memset(from->x_sin_zero, 0, sizeof(from->x_sin_zero));
+    }
+    if (from_len) {
+      *from_len = sizeof(N_XSOCKADDR_IN);
+    }
+    return size;
+  }
+
   // The host leaves this alone for a TCP socket and after an error.
   sockaddr_in nfrom{};
   socklen_t nfromlen = sizeof(sockaddr_in);
@@ -283,6 +330,10 @@ int XSocket::SendTo(uint8_t* buf, uint32_t buf_len, uint32_t flags, N_XSOCKADDR_
   }
   */
 
+  if (lan_ && to) {
+    return LanSendTo(buf, buf_len, to->sin_addr, to->sin_port);
+  }
+
   sockaddr_in nto;
   if (to) {
     // The be<> fields read back in host order; the host's sockaddr_in wants
@@ -294,6 +345,177 @@ int XSocket::SendTo(uint8_t* buf, uint32_t buf_len, uint32_t flags, N_XSOCKADDR_
 
   return sendto(native_handle_, reinterpret_cast<char*>(buf), buf_len, flags,
                 to ? (sockaddr*)&nto : nullptr, to_len);
+}
+
+namespace {
+
+int HostError() {
+#if REX_PLATFORM_WIN32
+  return WSAGetLastError();
+#else
+  return errno;
+#endif
+}
+
+// For the caller, who asks for it after this one returned; the log must not lose it.
+void SetHostError(int error) {
+#if REX_PLATFORM_WIN32
+  WSASetLastError(error);
+#else
+  errno = error;
+#endif
+}
+
+#if REX_PLATFORM_WIN32
+constexpr int kWouldBlock = WSAEWOULDBLOCK;
+constexpr int kTooLong = WSAEMSGSIZE;
+#else
+constexpr int kWouldBlock = EWOULDBLOCK;
+constexpr int kTooLong = EMSGSIZE;
+#endif
+
+sockaddr_in HostName(uint32_t address, uint16_t port) {
+  sockaddr_in name{};
+  name.sin_family = AF_INET;
+  name.sin_addr.s_addr = htonl(address);
+  name.sin_port = htons(port);
+  return name;
+}
+
+}  // namespace
+
+// This machine's own address and nothing else, and no other port when it is taken:
+// the others would never find it.
+X_STATUS XSocket::LanBind(uint16_t title_port) {
+#if REX_PLATFORM_WIN32
+  // Windows reports a packet that nobody took as an error (10054) of the next receive;
+  // the console does not. SIO_UDP_CONNRESET off.
+  DWORD off = 0, unused = 0;
+  WSAIoctl(native_handle_, _WSAIOW(IOC_VENDOR, 12), &off, sizeof(off), nullptr, 0, &unused, nullptr,
+           nullptr);
+#endif
+  const uint16_t port = lan_->ToWire(title_port);
+  const sockaddr_in own = HostName(lan_->address, port);
+  if (bind(native_handle_, (const sockaddr*)&own, sizeof(own)) < 0) {
+    const int error = HostError();
+    REXSYS_ERROR("network play: cannot listen on {} port {}, error {}",
+                 lan::AddressText(lan_->address), port, error);
+    lan::Log("cannot listen on {} port {}, error {}", lan::AddressText(lan_->address), port, error);
+    SetHostError(error);
+    return X_STATUS_UNSUCCESSFUL;
+  }
+  lan::Log("listening on {} port {} (the title's {})", lan::AddressText(lan_->address), port,
+           title_port);
+#if !REX_PLATFORM_WIN32
+  if (lan_->broadcasting && title_port) {
+    const sockaddr_in all = HostName(lan_->to.front(), port);
+    const int second = socket(AF_INET, SOCK_DGRAM, 0);
+    if (second >= 0 && bind(second, (const sockaddr*)&all, sizeof(all)) == 0) {
+      lan_broadcast_handle_ = second;
+    } else {
+      REXSYS_WARN("network play: cannot listen for broadcasts on port {}, error {}", port, errno);
+      if (second >= 0) {
+        rex::net::socket_close(second);
+      }
+    }
+  }
+#endif
+  bound_ = true;
+  bound_port_ = title_port;
+  return X_STATUS_SUCCESS;
+}
+
+int XSocket::LanSendTo(const uint8_t* buf, uint32_t buf_len, uint32_t to, uint16_t to_port) {
+  uint8_t packet[lan::kHeaderSize + lan::kLargestPacket];
+  if (buf_len > lan::kLargestPacket) {
+    SetHostError(kTooLong);
+    return -1;
+  }
+  lan::PutHeader(packet);
+  std::memcpy(packet + lan::kHeaderSize, buf, buf_len);
+  const int size = int(lan::kHeaderSize + buf_len);
+  lan::LogPacket(true, bound_port_, to, to_port, buf, buf_len);
+  const bool broadcast = to == 0xFFFFFFFF;
+  if (!broadcast && !lan_->Allowed(to)) {
+    // As a network that lost it: the address came from the title, or from a packet.
+    lan::Log("  not sent: {} is not a machine this one plays with", lan::AddressText(to));
+    return buf_len;
+  }
+  if (!bound_) {
+    LanBind(0);  // or the host would open a port on every address for the answer
+  }
+  int error = 0;
+  bool sent = false;
+  for (uint32_t address : broadcast ? lan_->to : std::vector<uint32_t>{to}) {
+    const sockaddr_in name = HostName(address, lan_->ToWire(to_port));
+    if (sendto(native_handle_, (const char*)packet, size, 0, (const sockaddr*)&name,
+               sizeof(name)) == size) {
+      sent = true;
+    } else {
+      error = HostError();
+      lan::Log("  sending to {} failed, error {}", lan::AddressText(address), error);
+    }
+  }
+  if (error && !sent) {
+    SetHostError(error);
+    return -1;
+  }
+  return buf_len;
+}
+
+// The next packet that is for the title. Whatever else arrives is taken and dropped; so
+// is a packet longer than the title's buffer, which the title could only misread.
+int XSocket::LanRecvFrom(uint8_t* buf, uint32_t buf_len, uint32_t* from, uint16_t* from_port) {
+  uint8_t packet[2048];
+  // (An end to it, or somebody who sends without a pause would hold the title here.)
+  for (int tries = 0; tries < 256; ++tries) {
+    sockaddr_in name{};
+    socklen_t name_len = sizeof(name);
+    auto size =
+        recvfrom(native_handle_, (char*)packet, sizeof(packet), 0, (sockaddr*)&name, &name_len);
+    int error = size < 0 ? HostError() : 0;
+#if REX_PLATFORM_WIN32
+    if (error == WSAEMSGSIZE || error == WSAECONNRESET || error == WSAENETRESET) {
+      continue;
+    }
+#else
+    if (size < 0 && lan_broadcast_handle_ != uint64_t(-1)) {
+      name_len = sizeof(name);
+      size = recvfrom(int(lan_broadcast_handle_), packet, sizeof(packet), MSG_DONTWAIT,
+                      (sockaddr*)&name, &name_len);
+      error = size < 0 ? HostError() : 0;
+    }
+#endif
+    if (size < 0) {
+      SetHostError(error);
+      return -1;
+    }
+    const uint32_t address = ntohl(name.sin_addr.s_addr);
+    const lan::Arrived arrived = lan::Check(*lan_, bound_port_, address, packet, size_t(size));
+    if (arrived == lan::Arrived::kOtherVersion) {
+      // So that the other one learns it too: a packet with nothing in it but the header.
+      uint8_t header[lan::kHeaderSize];
+      lan::PutHeader(header);
+      sendto(native_handle_, (const char*)header, sizeof(header), 0, (const sockaddr*)&name,
+             sizeof(name));
+    }
+    if (arrived != lan::Arrived::kForTitle) {
+      continue;
+    }
+    const size_t length = size_t(size) - lan::kHeaderSize;
+    if (length > buf_len) {
+      lan::Log("dropped {} bytes from {}: longer than the title's buffer of {}", length,
+               lan::AddressText(address), buf_len);
+      continue;
+    }
+    std::memcpy(buf, packet + lan::kHeaderSize, length);
+    *from = address;
+    *from_port = lan_->ToTitle(ntohs(name.sin_port));
+    lan::LogPacket(false, bound_port_, address, *from_port, buf, length);
+    return int(length);
+  }
+  SetHostError(kWouldBlock);
+  return -1;
 }
 
 bool XSocket::QueuePacket(uint32_t src_ip, uint16_t src_port, const uint8_t* buf, size_t len) {

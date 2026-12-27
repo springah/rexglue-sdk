@@ -11,6 +11,7 @@
  */
 
 #include <cstring>
+#include <memory>
 #include <queue>
 
 #include <rex/math.h>
@@ -18,6 +19,10 @@
 #include <rex/types.h>
 
 namespace rex::system {
+
+namespace lan {
+struct Play;
+}
 
 struct XSOCKADDR {
   rex::be<uint16_t> address_family;
@@ -140,6 +145,17 @@ class XSocket : public XObject {
   uint16_t bound_port_ = 0;
 
   bool broadcast_socket_ = false;
+
+  // Set while the title plays on the home network (rex/system/lan.h), for a datagram
+  // socket: the settings this one was opened with.
+  std::shared_ptr<const lan::Play> lan_;
+  // Linux and macOS give a socket with an address of its own no broadcasts: this
+  // second one listens to them.
+  uint64_t lan_broadcast_handle_ = -1;
+
+  X_STATUS LanBind(uint16_t title_port);
+  int LanRecvFrom(uint8_t* buf, uint32_t buf_len, uint32_t* from, uint16_t* from_port);
+  int LanSendTo(const uint8_t* buf, uint32_t buf_len, uint32_t to, uint16_t to_port);
 
   std::unique_ptr<rex::thread::Event> event_;
   std::mutex incoming_packet_mutex_;
