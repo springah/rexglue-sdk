@@ -11,6 +11,7 @@
 
 #include <rex/kernel/xam/apps/xgi_app.h>
 #include <rex/logging.h>
+#include <rex/system/lan.h>
 #include <rex/thread.h>
 
 namespace rex {
@@ -113,6 +114,29 @@ X_HRESULT XgiApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
           "{:08X})",
           session_ptr, flags, num_slots_public, num_slots_private, user_xuid, session_info_ptr,
           nonce_ptr);
+      if (const auto play = lan::Current(); play && (flags & 1) && session_info_ptr) {
+        // net_lan: this machine is the host, so the session is its own. XSESSION_INFO:
+        // an id of 8 bytes, the host's address (36, as XNetGetTitleXnAddr gives it) and
+        // a key of 16. The high four bits of the id say what kind: 0 is system link.
+        auto* info = memory_->TranslateVirtual<uint8_t*>(session_info_ptr);
+        std::memset(info, 0, 60);
+        lan::Random(info, 8);
+        info[0] &= 0x0F;
+        const uint32_t address = rex::byte_swap(play->address);
+        std::memcpy(info + 8, &address, 4);
+        info[8 + 10] = 0x02;
+        std::memcpy(info + 8 + 12, &address, 4);
+        lan::Random(info + 44, 16);
+        if (nonce_ptr) {
+          lan::Random(memory_->TranslateVirtual<uint8_t*>(nonce_ptr), 8);
+        }
+      }
+      return X_E_SUCCESS;
+    }
+    case 0x000B0013: {
+      if (!lan::Enabled())
+        break;
+      // XSessionLeaveLocal / Remote, laid out as the join above.
       return X_E_SUCCESS;
     }
     case 0x000B0011: {
