@@ -22,6 +22,7 @@
 #include <rex/types.h>
 #include <rex/string.h>
 #include <rex/system/kernel_state.h>
+#include <rex/system/lan.h>
 #include <rex/system/xam/user_profile.h>
 #include <rex/system/xenumerator.h>
 #include <rex/system/xio.h>
@@ -60,6 +61,10 @@ i32 XamUserGetXUID_entry(u32 user_index, u32 type_mask, mapped_u64 xuid_ptr) {
     }
   } else {
     result = X_E_INVALIDARG;
+  }
+  if (result == X_E_SUCCESS && lan::Enabled()) {
+    // Only the answers here: the profile keeps its id, the saves are found by it.
+    xuid = lan::PlayerXuid(xuid);
   }
   *xuid_ptr = xuid;
   return result;
@@ -100,6 +105,10 @@ i32 XamUserGetSigninInfo_entry(u32 user_index, u32 flags, ppc_ptr_t<X_USER_SIGNI
   info->xuid = user_profile->xuid();
   info->signin_state = user_profile->signin_state();
   rex::string::copy_truncating(info->name, user_profile->name(), rex::countof(info->name));
+  if (const auto play = lan::Current()) {
+    info->xuid = lan::PlayerXuid(user_profile->xuid());
+    rex::string::copy_truncating(info->name, play->name, rex::countof(info->name));
+  }
   return X_E_SUCCESS;
 }
 
@@ -114,7 +123,9 @@ u32 XamUserGetName_entry(u32 user_index, mapped_string buffer, u32 buffer_len) {
 
   const auto& user_profile = REX_KERNEL_STATE()->user_profile();
   const auto& user_name = user_profile->name();
-  rex::string::copy_truncating(buffer, user_name, std::min(buffer_len, uint32_t(16)));
+  const auto play = lan::Current();
+  rex::string::copy_truncating(buffer, play ? play->name : user_name,
+                               std::min(buffer_len, uint32_t(16)));
   return X_E_SUCCESS;
 }
 
@@ -382,8 +393,9 @@ u32 XamUserCheckPrivilege_entry(u32 user_index, u32 mask, mapped_u32 out_value) 
     }
   }
 
-  // If we deny everything, games should hopefully not try to do stuff.
-  *out_value = 0;
+  // If we deny everything, games should hopefully not try to do stuff. But to play with
+  // others (254, XPRIVILEGE_MULTIPLAYER_SESSIONS) is what net_lan is for.
+  *out_value = mask == 254 && lan::Enabled() ? 1 : 0;
   return X_ERROR_SUCCESS;
 }
 
