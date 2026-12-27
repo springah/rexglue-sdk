@@ -32,6 +32,8 @@ uint64_t clock_ms = 1000;
 bool always_says_no = false;  // a driver whose status is of no use
 int wrong_every = 0;          // one that says no by mistake at every n-th question
 bool starts_do_nothing = false;
+bool start_needs_force = false;  // a start at a size of nothing does nothing
+bool has_status = true;          // it can be asked whether an effect plays
 int asked = 0;
 
 SDL_Haptic* const kDevice = reinterpret_cast<SDL_Haptic*>(&next_id);
@@ -50,7 +52,8 @@ void Close(SDL_Haptic*) {
 }
 Uint32 Features(SDL_Haptic*) {
   return SDL_HAPTIC_CONSTANT | SDL_HAPTIC_SPRING | SDL_HAPTIC_DAMPER | SDL_HAPTIC_INERTIA |
-         SDL_HAPTIC_FRICTION | SDL_HAPTIC_SINE | SDL_HAPTIC_GAIN | SDL_HAPTIC_STATUS;
+         SDL_HAPTIC_FRICTION | SDL_HAPTIC_SINE | SDL_HAPTIC_GAIN |
+         (has_status ? SDL_HAPTIC_STATUS : 0u);
 }
 int Room(SDL_Haptic*) {
   return 128;
@@ -65,7 +68,11 @@ bool Update(SDL_Haptic*, int id, const SDL_HapticEffect* effect) {
   return true;
 }
 bool Run(SDL_Haptic*, int id, Uint32) {
-  effects[id].playing = effects[id].playing || !starts_do_nothing;
+  const SDL_HapticEffect& effect = effects[id].effect;
+  const bool of_no_use =
+      starts_do_nothing ||
+      (start_needs_force && effect.type == SDL_HAPTIC_CONSTANT && effect.constant.level == 0);
+  effects[id].playing = effects[id].playing || !of_no_use;
   ++effects[id].starts;
   return true;
 }
@@ -78,7 +85,8 @@ void Destroy(SDL_Haptic*, int id) {
 }
 bool Status(SDL_Haptic*, int id) {
   ++asked;
-  return effects[id].playing && !always_says_no && (wrong_every == 0 || asked % wrong_every != 0);
+  return has_status && effects[id].playing && !always_says_no &&
+         (wrong_every == 0 || asked % wrong_every != 0);
 }
 bool Gain(SDL_Haptic*, int) {
   return true;
@@ -134,6 +142,8 @@ struct Rig {
     made_up::always_says_no = false;
     made_up::wrong_every = 0;
     made_up::starts_do_nothing = false;
+    made_up::start_needs_force = false;
+    made_up::has_status = true;
     made_up::asked = 0;
     Set("wheel_force_feedback_strength", "100");
     Set("wheel_force_feedback_updated_limit", "100");
@@ -396,4 +406,87 @@ TEST_CASE("wheel: a title that starts and stops its effects is sent what it was 
   CHECK(made_up::asked == 0);
   for (const auto& [id, played] : made_up::effects)
     CHECK(played.starts <= 1);
+}
+
+// The order of things in a T300RS owner's second log (Rally v0.1.2, no force in
+// the race): the force made and started while the app holds forces off, test
+// pushes, the player's yes, the race. Times are seconds since the wheel was
+// found, 14:44:05 there.
+TEST_CASE("wheel: a force that was started while forces were held off is there in the race",
+          "[wheel]") {
+  Rig rig;
+  const uint64_t found_ms = made_up::clock_ms;
+  // Time goes by as in the app: a look at the wheel at each step.
+  const auto until = [&](double seconds) {
+    while (made_up::clock_ms < found_ms + static_cast<uint64_t>(seconds * 1000.0)) {
+      made_up::clock_ms += 16;
+      rex::input::WheelState state;
+      REQUIRE(rig.wheel.GetState(&state));
+    }
+  };
+  // SECTION runs once for each of these.
+  bool stops_in_menu = false, stops_in_race = false;
+  SECTION("a wheel that does what it is told") {}
+  SECTION("one that cannot be asked") {
+    made_up::has_status = false;
+  }
+  SECTION("one that cannot be asked, and drops the force in the menu") {
+    made_up::has_status = false;
+    stops_in_menu = true;
+  }
+  SECTION("one that cannot be asked, and takes no start at a size of nothing") {
+    made_up::has_status = false;
+    made_up::start_needs_force = true;
+  }
+  SECTION("one that drops the force in the menu and in the race") {
+    stops_in_menu = stops_in_race = true;
+  }
+  rig.wheel.OnJoystickRemoved(rig.id);  // found again, as the wheel it is now
+  REQUIRE(rig.wheel.OnJoystickAdded(rig.id));
+
+  Rig::Set("wheel_force_feedback_updated_limit", "25");
+  rig.wheel.FFHold(true);
+  until(84);
+  rig.RallyConnects();
+  CHECK(made_up::Felt() == 0);
+  until(248);
+  Rig::Set("wheel_force_feedback_flip_push", "true");
+  until(256);
+  REQUIRE(rig.wheel.FFTest(rex::input::WheelFFTestKind::kPushLeft));
+  CHECK(made_up::Felt() == -100);
+  until(269);
+  Rig::Set("wheel_force_feedback_flip_push", "false");
+  until(271);
+  REQUIRE(rig.wheel.FFTest(rex::input::WheelFFTestKind::kPushLeft));
+  CHECK(made_up::Felt() == 100);
+  until(273.2);
+  REQUIRE(rig.wheel.FFTest(rex::input::WheelFFTestKind::kPushRight));
+  CHECK(made_up::Felt() == -100);
+  until(290);
+  if (stops_in_menu) {
+    Rig::TheEffect().playing = false;
+  }
+  until(303);
+  Rig::Set("wheel_force_feedback_updated_limit", "100");
+  until(354);
+  Rig::Set("wheel_force_feedback_strength", "400");
+  until(412.5);
+  rig.wheel.FFHold(false);
+  until(415.7);
+  CHECK(made_up::Felt() == 0);
+  rig.RallySteps(95, kSecond);
+  CHECK(made_up::Felt() == -75);
+  rig.RallySteps(95, 10 * kSecond);
+  if (stops_in_race) {
+    Rig::TheEffect().playing = false;
+  }
+  rig.RallySteps(95, 16 * kSecond);
+  CHECK(made_up::Felt() == -75);
+  // F4 in the race, and on.
+  rig.wheel.FFHold(true);
+  CHECK(made_up::Felt() == 0);
+  until(458.5);
+  rig.wheel.FFHold(false);
+  rig.RallySteps(-95, kSecond);
+  CHECK(made_up::Felt() == 75);
 }
