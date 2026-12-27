@@ -100,6 +100,8 @@ class XSocket : public XObject {
 
   uint64_t native_handle() const { return native_handle_; }
   uint16_t bound_port() const { return bound_port_; }
+  // Opened for play on the home network (rex/system/lan.h).
+  bool on_home_network() const { return lan_ != nullptr; }
 
   X_STATUS Initialize(AddressFamily af, Type type, Protocol proto);
   X_STATUS Close();

@@ -142,6 +142,8 @@ struct State {
   Build build;
   Filter filter = nullptr;
   std::optional<OtherVersion> other;
+  int sockets = 0;
+  bool refresh_when_closed = false;
 };
 State& TheState() {
   static State* state = new State;  // never destroyed: threads may still ask at the end
@@ -389,10 +391,28 @@ std::shared_ptr<const Play> Current() {
   return state.play;
 }
 
-void Refresh() {
+void Refresh(bool now) {
   State& state = TheState();
   std::lock_guard<std::mutex> lock(state.mutex);
+  if (state.sockets > 0 && !now) {
+    state.refresh_when_closed = true;
+    return;
+  }
   Read(state);
+}
+
+void SocketOpened() {
+  State& state = TheState();
+  std::lock_guard<std::mutex> lock(state.mutex);
+  ++state.sockets;
+}
+
+void SocketClosed() {
+  State& state = TheState();
+  std::lock_guard<std::mutex> lock(state.mutex);
+  if (--state.sockets == 0 && std::exchange(state.refresh_when_closed, false)) {
+    Read(state);
+  }
 }
 
 std::string Problem() {

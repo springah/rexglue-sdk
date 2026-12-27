@@ -64,8 +64,11 @@ std::shared_ptr<const Play> Current();
 inline bool Enabled() {
   return Current() != nullptr;
 }
-// Reads the settings again. Sockets that are open keep what they were opened with.
-void Refresh();
+// Reads the settings again: at once, or while the title has sockets open, when the last
+// one closes. (`now`, for tests: at once in any case. An open socket keeps its own.)
+void Refresh(bool now = false);
+void SocketOpened();
+void SocketClosed();
 // Why network play is not on although the setting is; empty otherwise. For a player.
 std::string Problem();
 

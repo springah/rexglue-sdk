@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <utility>
 #include <vector>
 
 #include <rex/cvar.h>
@@ -71,6 +72,9 @@ X_STATUS XSocket::Initialize(AddressFamily af, Type type, Protocol proto) {
 
   if (type == Type::X_SOCK_DGRAM) {
     lan_ = lan::Current();
+    if (lan_) {
+      lan::SocketOpened();
+    }
   }
 
   return X_STATUS_SUCCESS;
@@ -80,6 +84,9 @@ X_STATUS XSocket::Close() {
   if (lan_broadcast_handle_ != uint64_t(-1)) {
     rex::net::socket_close(lan_broadcast_handle_);
     lan_broadcast_handle_ = -1;
+  }
+  if (std::exchange(lan_, nullptr)) {
+    lan::SocketClosed();
   }
   int ret = rex::net::socket_close(native_handle_);
   if (ret != 0) {
