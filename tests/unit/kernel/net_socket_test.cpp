@@ -31,6 +31,7 @@
 #include <rex/system/xthread.h>
 
 #if REX_PLATFORM_WIN32
+#define _WINSOCK_DEPRECATED_NO_WARNINGS  // inet_addr
 #include <WinSock2.h>
 
 #include <WS2tcpip.h>
@@ -53,6 +54,8 @@ REX_FUNC(__imp__NetDll_recvfrom);
 REX_FUNC(__imp__NetDll_WSACreateEvent);
 REX_FUNC(__imp__NetDll_WSAGetLastError);
 REX_FUNC(__imp__NetDll_WSASendTo);
+REX_FUNC(__imp__NetDll_WSARecvFrom);
+REX_FUNC(__imp__NetDll_WSAGetOverlappedResult);
 REX_FUNC(__imp__NetDll_WSASetEvent);
 REX_FUNC(__imp__NetDll_WSAWaitForMultipleEvents);
 }
@@ -166,10 +169,10 @@ class Peer {
     return size > 0 ? std::string(data, size_t(size)) : "";
   }
 
-  void send(uint16_t to_port, const std::string& text) {
+  void send(uint16_t to_port, const std::string& text, const char* address = "127.0.0.1") {
     sockaddr_in to{};
     to.sin_family = AF_INET;
-    to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    to.sin_addr.s_addr = inet_addr(address);
     to.sin_port = htons(to_port);
     ::sendto(socket_, text.data(), int(text.size()), 0, reinterpret_cast<sockaddr*>(&to),
              sizeof(to));
@@ -194,7 +197,7 @@ uint16_t FreePort() {
 
 // Offsets in the guest page.
 constexpr uint32_t kSockaddr = 0x000, kData = 0x040, kLength = 0x0C0, kBuffers = 0x100,
-                   kBytes = 0x120, kOverlapped = 0x140;
+                   kBytes = 0x120, kFlags = 0x130, kOverlapped = 0x140;
 
 bool IsSignaled(uint32_t event) {
   auto object =
@@ -360,7 +363,7 @@ void BeMachine(const char* address, const char* peer) {
   rex::cvar::SetFlagByName("net_lan", "true");
   rex::cvar::SetFlagByName("net_lan_address", address);
   rex::cvar::SetFlagByName("net_lan_peers", peer);
-  rex::system::lan::Refresh();
+  rex::system::lan::Refresh(true);
 }
 struct NoLan {
   ~NoLan() {
@@ -449,5 +452,78 @@ TEST_CASE("net_lan: two machines reach each other at the title's own ports", "[k
 
     guest.call(__imp__NetDll_closesocket, {1, one});
     guest.call(__imp__NetDll_closesocket, {1, two});
+  });
+}
+
+TEST_CASE("net_lan: WSARecvFrom waits, is filled in later and is ended by closesocket",
+          "[kernel][net]") {
+  RunAsGuest([](Guest& guest) {
+    NoLan after;
+    BeMachine("127.0.0.2", "127.0.0.1");
+    Peer peer;
+    // What a machine of this kind puts before its bytes.
+    const auto packet = [](const std::string& text) {
+      std::string all(rex::system::lan::kHeaderSize, 0);
+      rex::system::lan::PutHeader(reinterpret_cast<uint8_t*>(all.data()));
+      return all + text;
+    };
+    const uint16_t port = 1001, wire_port = rex::system::lan::Current()->ToWire(port);
+    const uint32_t s = guest.call(__imp__NetDll_socket, {1, 2, 2, 17});
+    REQUIRE(s != ~0u);
+    guest.put_sockaddr(guest.at(kSockaddr), port);
+    REQUIRE(guest.call(__imp__NetDll_bind, {1, s, guest.at(kSockaddr), 16}) == 0);
+    guest.put32(guest.at(kFlags), 1);
+    // FIONBIO, as titles do it.
+    REQUIRE(guest.call(__imp__NetDll_ioctlsocket, {1, s, 0x8004667E, guest.at(kFlags)}) == 0);
+    const uint32_t event = guest.call(__imp__NetDll_WSACreateEvent, {});
+    guest.put32(guest.at(kOverlapped) + 16, event);
+    guest.put32(guest.at(kBuffers) + 0, 64);
+    guest.put32(guest.at(kBuffers) + 4, guest.at(kData));
+
+    const auto receive = [&] {
+      std::memset(guest.host(guest.at(kSockaddr)), 0xEE, 16);
+      guest.put32(guest.at(kLength), 0);
+      return guest.call(__imp__NetDll_WSARecvFrom,
+                        {1, s, guest.at(kBuffers), 1, guest.at(kBytes), guest.at(kFlags),
+                         guest.at(kSockaddr), guest.at(kLength), guest.at(kOverlapped), 0});
+    };
+    const auto result = [&] {
+      return guest.call(__imp__NetDll_WSAGetOverlappedResult,
+                        {1, s, guest.at(kOverlapped), guest.at(kBytes), 0, guest.at(kFlags)});
+    };
+
+    // Nothing there yet.
+    CHECK(receive() == ~0u);
+    CHECK(guest.call(__imp__NetDll_WSAGetLastError, {}) == 997);
+    CHECK(guest.get32(guest.at(kOverlapped)) == 0x103);
+    CHECK(result() == 0);
+    CHECK(guest.call(__imp__NetDll_WSAGetLastError, {}) == 996);
+    CHECK_FALSE(IsSignaled(event));
+
+    peer.send(wire_port, packet("hello"), "127.0.0.2");
+    for (int i = 0; i < 200 && guest.get32(guest.at(kOverlapped)) == 0x103; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(result() == 1);
+    CHECK(guest.get32(guest.at(kBytes)) == 5);
+    CHECK(std::memcmp(guest.host(guest.at(kData)), "hello", 5) == 0);
+    CHECK(guest.get32(guest.at(kLength)) == 16);
+    CHECK(guest.get32(guest.at(kSockaddr)) ==
+          (0x00020000u | rex::system::lan::Current()->ToTitle(peer.port())));
+    CHECK(guest.get32(guest.at(kSockaddr) + 4) == 0x7F000001);
+    CHECK(IsSignaled(event));
+
+    // There already: finished in the call.
+    peer.send(wire_port, packet("again!"), "127.0.0.2");
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    CHECK(receive() == 0);
+    CHECK(guest.get32(guest.at(kBytes)) == 6);
+    CHECK(result() == 1);
+
+    // Closed while it waits.
+    CHECK(receive() == ~0u);
+    CHECK(guest.call(__imp__NetDll_closesocket, {1, s}) == 0);
+    CHECK(guest.get32(guest.at(kOverlapped)) == 995);
+    CHECK(IsSignaled(event));
   });
 }

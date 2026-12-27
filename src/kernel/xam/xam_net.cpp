@@ -12,6 +12,7 @@
 // Disable warnings about unused parameters for kernel functions
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 
+#include <atomic>
 #include <cstring>
 
 #if REX_PLATFORM_MAC
@@ -28,6 +29,7 @@
 #include <rex/types.h>
 #include <rex/string.h>
 #include <rex/system/kernel_state.h>
+#include <rex/system/lan.h>
 #include <rex/system/xevent.h>
 #include <rex/system/xsocket.h>
 #include <rex/system/xthread.h>
@@ -234,6 +236,10 @@ u32 NetDll_XNetRandom_entry(u32 caller, mapped_void buffer_ptr, u32 length) {
   // For now, constant values.
   // This makes replicating things easier.
   std::memset(buffer_ptr, 0xBB, length);
+  if (lan::Enabled()) {
+    // Titles tell one PC's packets from another's by these.
+    lan::Random(buffer_ptr, length);
+  }
 
   return 0;
 }
@@ -295,11 +301,130 @@ u32 NetDll_WSAGetLastError_entry() {
   return XThread::GetLastError();
 }
 
+namespace {
+
+// The answer of a finished request, and its event. `error` 0 is a good one.
+void CompleteOverlapped(uint32_t overlapped_ptr, uint32_t error, uint32_t bytes) {
+  auto overlapped = REX_KERNEL_MEMORY()->TranslateVirtual<XWSAOVERLAPPED*>(overlapped_ptr);
+  overlapped->internal_high = bytes;
+  // A title that looks at this word from another thread must find the data behind it.
+  std::atomic_thread_fence(std::memory_order_release);
+  overlapped->internal = error;
+  if (overlapped->event_handle) {
+    auto ev = REX_KERNEL_OBJECTS()->LookupObject<XEvent>(overlapped->event_handle);
+    if (ev) {
+      ev->Set(0, false);
+    }
+  }
+}
+
+constexpr uint32_t kWsaWouldBlock = 10035;
+constexpr uint32_t kWsaOperationAborted = 995;
+constexpr uint32_t kWsaIoIncomplete = 996;
+constexpr uint32_t kWsaIoPending = 997;
+
+uint32_t HostSocketError() {
+#if REX_PLATFORM_WIN32
+  return WSAGetLastError();
+#else
+  return errno == EAGAIN || errno == EWOULDBLOCK ? kWsaWouldBlock : 10054;
+#endif
+}
+
+// net_lan: a receive that waits. The title's socket is non-blocking,
+// so a receive with nothing there says "would block" and the request is kept until
+// something is (rex/system/lan.h).
+u32 LanReceive(uint32_t socket_handle, const object_ref<XSocket>& socket, uint32_t buffer_ptr,
+               uint32_t buffer_len, uint32_t bytes_ptr, uint32_t from_ptr, uint32_t fromlen_ptr,
+               uint32_t overlapped_ptr) {
+  auto receive = [=](uint32_t* error) -> int {
+    N_XSOCKADDR_IN from;
+    int ret = socket->RecvFrom(REX_KERNEL_MEMORY()->TranslateVirtual<uint8_t*>(buffer_ptr),
+                               buffer_len, 0, &from, nullptr);
+    *error = ret < 0 ? HostSocketError() : 0;
+    if (ret >= 0 && from_ptr) {
+      auto out = REX_KERNEL_MEMORY()->TranslateVirtual<XSOCKADDR_IN*>(from_ptr);
+      out->sin_family = from.sin_family;
+      out->sin_port = from.sin_port;
+      out->sin_addr = from.sin_addr;
+      std::memset(out->x_sin_zero, 0, sizeof(out->x_sin_zero));
+      if (fromlen_ptr) {
+        *REX_KERNEL_MEMORY()->TranslateVirtual<rex::be<uint32_t>*>(fromlen_ptr) = 16;
+      }
+    }
+    return ret;
+  };
+
+  auto overlapped = overlapped_ptr
+                        ? REX_KERNEL_MEMORY()->TranslateVirtual<XWSAOVERLAPPED*>(overlapped_ptr)
+                        : nullptr;
+  if (overlapped) {
+    // STATUS_PENDING, as in Win32's HasOverlappedIoCompleted: Daytona USA looks at
+    // this word once a step (guest 0x8247D288) and never waits for the event.
+    overlapped->internal = X_STATUS_PENDING;
+    overlapped->internal_high = 0;
+    if (overlapped->event_handle) {
+      auto ev = REX_KERNEL_OBJECTS()->LookupObject<XEvent>(overlapped->event_handle);
+      if (ev) {
+        ev->Reset();
+      }
+    }
+  }
+
+  uint32_t error = 0;
+  const int ret = receive(&error);
+  if (ret >= 0) {
+    if (bytes_ptr) {
+      *REX_KERNEL_MEMORY()->TranslateVirtual<rex::be<uint32_t>*>(bytes_ptr) = ret;
+    }
+    if (overlapped) {
+      CompleteOverlapped(overlapped_ptr, 0, ret);
+    }
+    return 0;
+  }
+  if (error != kWsaWouldBlock || !overlapped) {
+    XThread::SetLastError(error);
+    return -1;
+  }
+
+  lan::PendingReceive pending;
+  pending.socket_handle = socket_handle;
+  pending.overlapped = overlapped_ptr;
+  pending.native_socket = socket->native_handle();
+  pending.try_receive = [=]() {
+    uint32_t receive_error = 0;
+    const int size = receive(&receive_error);
+    if (size < 0 && receive_error == kWsaWouldBlock) {
+      return false;
+    }
+    CompleteOverlapped(overlapped_ptr, receive_error, size < 0 ? 0 : size);
+    return true;
+  };
+  pending.cancel = [=]() { CompleteOverlapped(overlapped_ptr, kWsaOperationAborted, 0); };
+  lan::AddPending(std::move(pending));
+  XThread::SetLastError(kWsaIoPending);
+  return -1;
+}
+
+}  // namespace
+
 u32 NetDll_WSARecvFrom_entry(u32 caller, u32 socket, ppc_ptr_t<XWSABUF> buffers_ptr,
                              u32 buffer_count, mapped_u32 num_bytes_recv, mapped_u32 flags_ptr,
                              ppc_ptr_t<XSOCKADDR_IN> from_addr, mapped_u32 fromlen_ptr,
                              ppc_ptr_t<XWSAOVERLAPPED> overlapped_ptr,
                              mapped_void completion_routine_ptr) {
+  if (auto object = REX_KERNEL_OBJECTS()->LookupObject<XSocket>(socket);
+      object && object->on_home_network()) {
+    if (!buffers_ptr || buffer_count != 1) {
+      lan::Log("WSARecvFrom with {} buffers is not written", uint32_t(buffer_count));
+      XThread::SetLastError(0x2726);  // WSAEINVAL
+      return -1;
+    }
+    return LanReceive(socket, object, buffers_ptr->buf_ptr, buffers_ptr->len,
+                      num_bytes_recv.guest_address(), from_addr.guest_address(),
+                      fromlen_ptr.guest_address(), overlapped_ptr.guest_address());
+  }
+
   if (overlapped_ptr) {
     // auto evt = REX_KERNEL_OBJECTS()->LookupObject<XEvent>(
     //    overlapped_ptr->event_handle);
@@ -312,6 +437,37 @@ u32 NetDll_WSARecvFrom_entry(u32 caller, u32 socket, ppc_ptr_t<XWSABUF> buffers_
   // we're not going to be receiving packets any time soon
   // return error so we don't wait on that - Cancerous
   return -1;
+}
+
+// (caller, socket, overlapped, bytes, wait, flags) -> TRUE when the request is done
+// and went well.
+u32 NetDll_WSAGetOverlappedResult_entry(u32 caller, u32 socket,
+                                        ppc_ptr_t<XWSAOVERLAPPED> overlapped, mapped_u32 num_bytes,
+                                        u32 wait, mapped_u32 flags_ptr) {
+  if (!lan::Enabled()) {
+    // As the bare stub that was here: the first argument is the answer.
+    REXKRNL_WARN("{} STUB", "__imp__NetDll_WSAGetOverlappedResult");
+    return caller;
+  }
+  while (lan::IsPending(overlapped.guest_address())) {
+    if (!wait) {
+      XThread::SetLastError(kWsaIoIncomplete);
+      return 0;
+    }
+    rex::thread::Sleep(std::chrono::milliseconds(1));
+  }
+  if (num_bytes) {
+    *num_bytes = uint32_t(overlapped->internal_high);
+  }
+  if (flags_ptr) {
+    *flags_ptr = 0;
+  }
+  const uint32_t error = overlapped->internal;
+  if (error) {
+    XThread::SetLastError(error);
+    return 0;
+  }
+  return 1;
 }
 
 // If the socket is a VDP socket, buffer 0 is the game data length, and buffer 1
@@ -510,6 +666,14 @@ u32 NetDll_XNetGetTitleXnAddr_entry(u32 caller, ppc_ptr_t<XNADDR> addr_ptr) {
 
   std::memset(addr_ptr->abOnline, 0, 20);
 
+  if (const auto play = lan::Current()) {
+    // Made from the address alone, so that another PC can make it from a packet.
+    addr_ptr->ina.s_addr = htonl(play->address);
+    addr_ptr->abEnet[0] = 0x02;  // "locally administered"
+    addr_ptr->abEnet[1] = 0;
+    std::memcpy(addr_ptr->abEnet + 2, &addr_ptr->ina.s_addr, 4);
+  }
+
   return XnAddrStatus::XNET_GET_XNADDR_STATIC;
 }
 
@@ -534,6 +698,10 @@ void NetDll_XNetInAddrToString_entry(u32 caller, u32 in_addr, mapped_string stri
 // subsequent socket calls (like a handle to a XNet address)
 u32 NetDll_XNetXnAddrToInAddr_entry(u32 caller, ppc_ptr_t<XNADDR> xn_addr, mapped_void xid,
                                     mapped_void in_addr) {
+  if (lan::Enabled() && xn_addr && in_addr) {
+    std::memcpy(in_addr, &xn_addr->ina, 4);  // no handle: the address itself
+    return 0;
+  }
   return 1;
 }
 
@@ -613,6 +781,9 @@ u32 NetDll_XNetQosRelease_entry(u32 caller, ppc_ptr_t<XNQOS> qos) {
 
 u32 NetDll_XNetQosListen_entry(u32 caller, mapped_void id, mapped_void data, u32 data_size, u32 r7,
                                u32 flags) {
+  if (lan::Enabled()) {
+    return 0;  // nobody asks: system link does not measure
+  }
   return X_ERROR_FUNCTION_FAILED;
 }
 
@@ -659,6 +830,9 @@ u32 NetDll_closesocket_entry(u32 caller, u32 socket_handle) {
 
   // TODO: Absolutely delete this object. It is no longer valid after calling
   // closesocket.
+  if (socket->on_home_network()) {
+    lan::CancelPending(socket_handle);
+  }
   socket->Close();
   socket->ReleaseHandle();
   return 0;
@@ -999,6 +1173,8 @@ REX_EXPORT(__imp__NetDll_WSAStartup, rex::kernel::xam::NetDll_WSAStartup_entry)
 REX_EXPORT(__imp__NetDll_WSACleanup, rex::kernel::xam::NetDll_WSACleanup_entry)
 REX_EXPORT(__imp__NetDll_WSAGetLastError, rex::kernel::xam::NetDll_WSAGetLastError_entry)
 REX_EXPORT(__imp__NetDll_WSARecvFrom, rex::kernel::xam::NetDll_WSARecvFrom_entry)
+REX_EXPORT(__imp__NetDll_WSAGetOverlappedResult,
+           rex::kernel::xam::NetDll_WSAGetOverlappedResult_entry)
 REX_EXPORT(__imp__NetDll_WSASendTo, rex::kernel::xam::NetDll_WSASendTo_entry)
 REX_EXPORT(__imp__NetDll_WSAWaitForMultipleEvents,
            rex::kernel::xam::NetDll_WSAWaitForMultipleEvents_entry)
@@ -1056,7 +1232,6 @@ REX_EXPORT_STUB(__imp__NetDll_UpnpSearchGetDevices);
 REX_EXPORT_STUB(__imp__NetDll_UpnpStartup);
 REX_EXPORT_STUB(__imp__NetDll_WSACancelOverlappedIO);
 REX_EXPORT_STUB(__imp__NetDll_WSAEventSelect);
-REX_EXPORT_STUB(__imp__NetDll_WSAGetOverlappedResult);
 REX_EXPORT_STUB(__imp__NetDll_WSARecv);
 REX_EXPORT_STUB(__imp__NetDll_WSASend);
 REX_EXPORT_STUB(__imp__NetDll_WSAStartupEx);
