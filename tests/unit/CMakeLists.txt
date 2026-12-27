@@ -16,6 +16,7 @@ add_executable(unit_tests
     ppc/stack_test.cpp
     system/guest_path_test.cpp
     system/achievement_manager_test.cpp
+    system/lan_test.cpp
     system/function_dispatcher_test.cpp
     codegen/manifest_test.cpp
     rexglue/migration_scan_test.cpp
