@@ -386,9 +386,12 @@ class SDLWheel {
     uint32_t updates = 0, sent = 0;
     int low = 0, high = 0;    // the title's magnitudes
     int left = 0, right = 0;  // strongest level sent each way, 0..32767
-    uint32_t restarts = 0;    // the device said that it was not playing
+    uint32_t restarts = 0;    // the device said that it was not playing, and was believed
   };
   Tally tally_;
+  // What the device's answers whether an effect plays are worth.
+  bool status_said_yes_ = false;  // it has said so of one that does
+  bool status_useless_ = false;   // it says no right after a start
 
   // The rumble effect: made on the device the first time there is something to
   // play. `level` is what the title asked for, 0..1.

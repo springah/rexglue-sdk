@@ -237,12 +237,25 @@ TEST_CASE("wheel: an updated force that was stopped behind the title's back come
     rig.RallySteps(-95, kSecond);
     CHECK(made_up::Felt() == 75);
   }
-  SECTION("in the race, within a second or so") {
-    rig.RallySteps(-95, 2 * kSecond);
-    Rig::TheEffect().playing = false;
-    CHECK(made_up::Felt() == 0);
-    rig.RallySteps(-95, kSecond + 2);
-    CHECK(made_up::Felt() == 75);
+  SECTION("in the race, within a second or so, and little by little") {
+    rig.RallySteps(-114, 3 * kSecond);
+    CHECK(made_up::Felt() == 90);
+    for (int times = 0; times < 2; ++times) {
+      Rig::TheEffect().playing = false;
+      CHECK(made_up::Felt() == 0);
+      int step = 0, before = 0, half = 0;
+      for (int i = 1; i <= 2 * kSecond; ++i) {
+        rig.RallySteps(-114, 1);
+        const int now = made_up::Felt();
+        step = std::max(step, std::abs(now - before));
+        if (half == 0 && now >= 45)
+          half = i;
+        before = now;
+      }
+      CHECK(before == 90);
+      CHECK(step <= 5);  // percent of the wheel's force, in 16 ms
+      CHECK(half >= 20);
+    }
   }
   SECTION("while the app holds the title still") {
     rig.RallySteps(-95, kSecond);
@@ -271,6 +284,23 @@ TEST_CASE("wheel: a force that plays is left alone", "[wheel]") {
     rig.RallySteps(-60, 30 * kSecond);
     CHECK(Rig::TheEffect().starts <= starts + 6);
     CHECK(made_up::Felt() == 47);
+  }
+  SECTION("nor is one that has never said yes: one short dip, and no more in later races") {
+    Rig other;
+    made_up::always_says_no = true;
+    other.RallyConnects();
+    other.RallySteps(-60, 5 * kSecond);
+    for (int race = 0; race < 2; ++race) {
+      other.wheel.FFHold(true);
+      other.wheel.FFHold(false);
+      other.RallySteps(-60, kSecond);
+      int least = 100;
+      for (int i = 0; i < 10 * kSecond; ++i) {
+        other.RallySteps(-60, 1);
+        least = std::min(least, made_up::Felt());
+      }
+      CHECK(least == 47);
+    }
   }
   SECTION("a title that stops its force has it stopped") {
     const FFOperation stop{1, rex::input::kFFOperationStop};

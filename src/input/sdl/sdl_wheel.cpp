@@ -1463,7 +1463,8 @@ constexpr Uint16 kRumblePeriodMs = 40;  // 25 a second: a buzz, not a shove
 // After a refused update the effect is stopped; one try a second to go on.
 constexpr uint64_t kUpdateRefusedMs = 1000;
 // How often the device is asked whether an updated force still plays, and how
-// many answers "no" in a row are believed (a driver may always say no).
+// many answers "no" in a row are believed: of a device that has said yes before.
+// Of one that never has, a single one: its driver may always say no.
 constexpr uint64_t kAskPlayingMs = 1000;
 constexpr uint32_t kNotPlayingMost = 5;
 
@@ -1799,6 +1800,7 @@ void SDLWheel::CloseHaptic() {
     effect.playing = false;
   }
   haptic_features_ = 0;
+  status_said_yes_ = status_useless_ = false;
   device_gain_percent_ = -1;
 }
 
@@ -2458,45 +2460,49 @@ void SDLWheel::KeepUpdatedPlaying(Effect& effect) {
     return;  // the start waits for a force: one at a size of nothing is worth little
   }
   const uint64_t now = SDL_GetTicks();
-  bool stopped = false;
-  if (!effect.start_due) {
-    if (now - effect.asked_ms < kAskPlayingMs || effect.not_playing > kNotPlayingMost ||
-        !(haptic_features_ & SDL_HAPTIC_STATUS)) {
+  if (effect.start_due) {
+    // A start of an effect that does play begins its time anew and is not felt.
+    if (!SDL_RunHapticEffect(haptic_, effect.sdl_id, 1)) {
+      Refused(effect, true);
       return;
     }
+    effect.start_due = false;
+    effect.started_ms = now;
     effect.asked_ms = now;
-    if (SDL_GetHapticEffectStatus(haptic_, effect.sdl_id)) {
-      effect.not_playing = 0;
-      return;
-    }
-    stopped = true;
-    ++effect.not_playing;
-  }
-  // A start of an effect that does play begins its time anew and is not felt.
-  if (!SDL_RunHapticEffect(haptic_, effect.sdl_id, 1)) {
-    Refused(effect, true);
     return;
   }
-  effect.start_due = false;
-  effect.started_ms = now;
+  if (now - effect.asked_ms < kAskPlayingMs || status_useless_ ||
+      !(haptic_features_ & SDL_HAPTIC_STATUS)) {
+    return;
+  }
   effect.asked_ms = now;
-  if (!stopped) {
+  if (SDL_GetHapticEffectStatus(haptic_, effect.sdl_id)) {
+    status_said_yes_ = true;
+    effect.not_playing = 0;
+    return;
+  }
+  if (++effect.not_playing > (status_said_yes_ ? kNotPlayingMost : 1)) {
+    status_useless_ = true;
+    if (FFSay(true)) {
+      REXLOG_WARN(
+          "wheel: force feedback: this wheel says that a force is not playing right after its "
+          "start, every time: its answer is not used any more");
+    }
     return;
   }
   ++tally_.restarts;
-  if (effect.not_playing > kNotPlayingMost) {
-    if (FFSay(true)) {
-      REXLOG_WARN(
-          "wheel: force feedback effect {}: the wheel says each time that it is not playing; not "
-          "asked again until the force begins anew",
-          effect.def.id);
-    }
-  } else if (FFSay(true)) {
+  if (FFSay(true)) {
     REXLOG_WARN(
         "wheel: force feedback effect {} was not playing on the wheel any more, though nobody "
         "stopped it: started again",
         effect.def.id);
   }
+  // The rim was free a moment ago: no force first, and the title's comes back
+  // little by little, like every other force that begins (StreamFactor). The
+  // start goes out with the first of it.
+  effect.fade_in_ms = now;
+  effect.start_due = true;
+  SendUpdate(effect, true);
 }
 
 void SDLWheel::SayTally() {
@@ -2505,11 +2511,15 @@ void SDLWheel::SayTally() {
     REXLOG_WARN(
         "wheel: force feedback: the game's force while it was let through: {} updates, {} {}, "
         "magnitude {:+} to {:+} of 127; strongest left {:.0f} %, right {:.0f} % of the wheel's "
-        "force (strength {} %, limit {} %); found stopped and started again {} times",
+        "force (strength {} %, limit {} %); {}",
         tally_.updates, tally_.sent, haptic_ ? "sent to the wheel" : "would be sent", tally_.low,
         tally_.high, percent(tally_.left), percent(tally_.right),
         REXCVAR_GET(wheel_force_feedback_strength), REXCVAR_GET(wheel_force_feedback_updated_limit),
-        tally_.restarts);
+        status_useless_
+            ? std::string("whether the wheel dropped it is not known: it always says no")
+        : status_said_yes_ || tally_.restarts > 0
+            ? fmt::format("dropped by the wheel and started again {} times", tally_.restarts)
+            : std::string("the wheel was not asked whether it played"));
   }
   tally_ = Tally{};
 }
