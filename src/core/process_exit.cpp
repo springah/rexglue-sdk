@@ -12,6 +12,7 @@
 #include <rex/process_exit.h>
 
 #include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <system_error>
 #include <thread>
@@ -21,6 +22,8 @@
 
 #if REX_PLATFORM_WIN32
 #include "platform_win.h"
+
+#include <tlhelp32.h>
 #endif
 
 namespace rex {
@@ -33,6 +36,40 @@ constexpr std::chrono::milliseconds kLastWordsLimit{2500};
 std::atomic<bool> g_watching{false};
 std::atomic<bool> g_said{false};
 std::atomic<const char*> g_step{"the beginning"};
+
+// A thread has to run once more to end, and the process is there until all have. A
+// graphics driver keeps some at the lowest priority there is (seen: six, with Vulkan):
+// on a PC whose cores are all busy they got no turn for 6 to 10 seconds, and the
+// process stayed as long, whichever way it was ended. The priority class of the process
+// does not move such threads, so each is raised by itself.
+void HurryAllThreads() {
+#if REX_PLATFORM_WIN32
+  const HANDLE snapshot = ::CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+  if (snapshot == INVALID_HANDLE_VALUE) {
+    return;
+  }
+  THREADENTRY32 entry{};
+  entry.dwSize = sizeof(entry);
+  for (BOOL more = ::Thread32First(snapshot, &entry); more;
+       more = ::Thread32Next(snapshot, &entry)) {
+    if (entry.th32OwnerProcessID != ::GetCurrentProcessId()) {
+      continue;
+    }
+    if (const HANDLE thread = ::OpenThread(THREAD_SET_INFORMATION, FALSE, entry.th32ThreadID)) {
+      ::SetThreadPriority(thread, THREAD_PRIORITY_HIGHEST);
+      ::CloseHandle(thread);
+    }
+  }
+  ::CloseHandle(snapshot);
+#endif
+}
+
+[[noreturn]] void EndNow(int exit_code) {
+#if REX_PLATFORM_WIN32
+  ::TerminateProcess(::GetCurrentProcess(), static_cast<UINT>(exit_code));
+#endif
+  std::_Exit(exit_code);
+}
 
 }  // namespace
 
@@ -50,7 +87,7 @@ void BeginExitWatch(int exit_code, std::chrono::milliseconds limit) {
       while (!g_said.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < until) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
       }
-      EndProcess(exit_code);
+      EndNow(exit_code);
     }).detach();
     std::thread([exit_code, limit] {
       std::this_thread::sleep_for(limit);
@@ -59,6 +96,7 @@ void BeginExitWatch(int exit_code, std::chrono::milliseconds limit) {
           "{}",
           limit.count(), g_step.load(std::memory_order_acquire), exit_code);
       FlushLogging();
+      HurryAllThreads();
       g_said.store(true, std::memory_order_release);
     }).detach();
   } catch (const std::system_error&) {
@@ -71,10 +109,17 @@ void SetExitStep(const char* step) {
 }
 
 void EndProcess(int exit_code) {
-#if REX_PLATFORM_WIN32
-  ::TerminateProcess(::GetCurrentProcess(), static_cast<UINT>(exit_code));
-#endif
-  std::_Exit(exit_code);
+  HurryAllThreads();
+  EndNow(exit_code);
+}
+
+void FlushAndEndProcess(int exit_code) {
+  BeginExitWatch(exit_code);
+  SetExitStep("the last lines of the log");
+  FlushLogging();
+  std::fflush(stdout);
+  std::fflush(stderr);
+  EndProcess(exit_code);
 }
 
 }  // namespace rex

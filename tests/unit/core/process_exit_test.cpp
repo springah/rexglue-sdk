@@ -19,6 +19,7 @@
 #include <iterator>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include <catch2/catch_session.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -66,6 +67,19 @@ int Child(const std::string& how, const char* log) {
       std::this_thread::sleep_for(1ms);
     }
   }
+#if REX_PLATFORM_WIN32
+  if (how == "idle" || how == "idle, std::_Exit") {
+    // Threads as a graphics driver has them, on a PC without a free core.
+    for (int i = 0; i < 6; ++i) {
+      std::thread([] { std::this_thread::sleep_for(1h); }).detach();
+      std::thread([] {
+        ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_IDLE);
+        std::this_thread::sleep_for(1h);
+      }).detach();
+    }
+    std::this_thread::sleep_for(500ms);
+  }
+#endif
   if (how != "lock, no watch") {
     rex::BeginExitWatch(kCode, kLimit);
     rex::BeginExitWatch(kCode + 1, kLimit / 10);  // does not count
@@ -83,10 +97,10 @@ int Child(const std::string& how, const char* log) {
   }
   REXLOG_INFO("the last line");
   rex::FlushLogging();
-  if (how == "dll, std::_Exit") {
+  if (how == "dll, std::_Exit" || how == "idle, std::_Exit") {
     std::_Exit(kCode);
   }
-  rex::EndProcess(kCode);
+  rex::FlushAndEndProcess(kCode);
 }
 
 struct Outcome {
@@ -170,6 +184,27 @@ TEST_CASE("exit: a close that waits for the kernel's lock for ever", "[exit]") {
 }
 
 #if REX_PLATFORM_WIN32
+TEST_CASE("exit: threads of the lowest priority, and no core free", "[exit]") {
+  std::atomic<bool> stop{false};
+  std::vector<std::thread> busy;
+  for (unsigned i = 0; i < std::thread::hardware_concurrency(); ++i) {
+    busy.emplace_back([&stop] {
+      while (!stop) {}
+    });
+  }
+  const Outcome out = Run("idle", 30s);
+  // For the reader of -s only: how long depends on Windows and on what else runs.
+  const Outcome old = Run("idle, std::_Exit", 30s);
+  stop = true;
+  for (std::thread& thread : busy) {
+    thread.join();
+  }
+  INFO("this way " << out.took.count() << " ms, std::_Exit " << old.took.count() << " ms");
+  CHECK(out.ended);
+  CHECK(out.code == kCode);
+  CHECK(out.took < 4s);
+}
+
 TEST_CASE("exit: a DLL whose exit code never returns", "[exit]") {
   // The watch is on in both: std::_Exit has ended its threads by then.
   CHECK_FALSE(Run("dll, std::_Exit", 8s).ended);

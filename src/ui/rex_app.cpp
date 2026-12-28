@@ -181,8 +181,7 @@ bool ReXApp::OnInitialize() {
 // rest.
 void ReXApp::ExitAfterFailedLaunch() {
   REXLOG_INFO("Launch failed; hard-exiting process.");
-  rex::FlushLogging();
-  rex::EndProcess(EXIT_FAILURE);
+  rex::FlushAndEndProcess(EXIT_FAILURE);
 }
 
 bool ReXApp::SetupEnvironment() {
@@ -620,9 +619,7 @@ void ReXApp::LaunchModule() {
         rex::SetExitStep("the wheel's forces");
         StopForcesForExit();
         REXLOG_INFO("Title exited; hard-exiting process.");
-        rex::SetExitStep("the last lines of the log");
-        rex::FlushLogging();
-        rex::EndProcess(0);
+        rex::FlushAndEndProcess(0);
       }
     });
   });
@@ -683,9 +680,7 @@ void ReXApp::OnClosing(ui::UIEvent& e) {
   // ShutdownLogging, which frees loggers a straggler may still use); the OS
   // reclaims the rest.
   REXLOG_INFO("Title terminated; hard-exiting process.");
-  rex::SetExitStep("the last lines of the log");
-  rex::FlushLogging();
-  rex::EndProcess(0);
+  rex::FlushAndEndProcess(0);
 }
 
 bool ReXApp::OnCloseRequested(ui::UIEvent& e) {

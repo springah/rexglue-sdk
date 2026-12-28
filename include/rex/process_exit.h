@@ -34,4 +34,9 @@ void SetExitStep(const char* step);
 // for ever. Nothing is flushed or closed here: FlushLogging comes first.
 [[noreturn]] void EndProcess(int exit_code);
 
+// The way out for a program that has nothing left to do, where it used to flush the log
+// and call std::_Exit: under the watch (begun here if it was not yet), the log and the
+// console written out, then EndProcess.
+[[noreturn]] void FlushAndEndProcess(int exit_code);
+
 }  // namespace rex
