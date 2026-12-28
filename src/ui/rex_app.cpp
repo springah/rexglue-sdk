@@ -20,6 +20,7 @@
 #include <rex/filesystem.h>
 #include <rex/logging/sink.h>
 #include <rex/logging.h>
+#include <rex/process_exit.h>
 #include <rex/ui/overlay/achievement_toast.h>
 #include <rex/ui/overlay/achievements_overlay.h>
 #include <rex/ui/overlay/console_overlay.h>
@@ -181,7 +182,7 @@ bool ReXApp::OnInitialize() {
 void ReXApp::ExitAfterFailedLaunch() {
   REXLOG_INFO("Launch failed; hard-exiting process.");
   rex::FlushLogging();
-  std::_Exit(EXIT_FAILURE);
+  rex::EndProcess(EXIT_FAILURE);
 }
 
 bool ReXApp::SetupEnvironment() {
@@ -615,10 +616,13 @@ void ReXApp::LaunchModule() {
         // holding a host lock (seen: the Windows loader lock) makes subsystem
         // teardown hang in the first thread join (audio driver close).
         // Hard-exit as the window-close path does; the OS reclaims the rest.
+        rex::BeginExitWatch(0);
+        rex::SetExitStep("the wheel's forces");
         StopForcesForExit();
         REXLOG_INFO("Title exited; hard-exiting process.");
+        rex::SetExitStep("the last lines of the log");
         rex::FlushLogging();
-        std::_Exit(0);
+        rex::EndProcess(0);
       }
     });
   });
@@ -663,9 +667,13 @@ void ReXApp::OnClosing(ui::UIEvent& e) {
   (void)e;
   REXLOG_INFO("Window closing, shutting down...");
   shutting_down_.store(true, std::memory_order_release);
+  // What follows waits for locks that others hold. The settings are saved by now
+  // (OnWindowCloseRequested), and the close itself takes well under a second.
+  rex::BeginExitWatch(0);
   // The input driver's own OnClosing, which would do this, comes after this one
   // and so never runs. Before the title's threads are ended: one of them may
   // hold the driver's lock.
+  rex::SetExitStep("the wheel's forces");
   StopForcesForExit();
   if (runtime_ && runtime_->kernel_state()) {
     runtime_->kernel_state()->TerminateTitle();
@@ -675,8 +683,9 @@ void ReXApp::OnClosing(ui::UIEvent& e) {
   // ShutdownLogging, which frees loggers a straggler may still use); the OS
   // reclaims the rest.
   REXLOG_INFO("Title terminated; hard-exiting process.");
+  rex::SetExitStep("the last lines of the log");
   rex::FlushLogging();
-  std::_Exit(0);
+  rex::EndProcess(0);
 }
 
 bool ReXApp::OnCloseRequested(ui::UIEvent& e) {

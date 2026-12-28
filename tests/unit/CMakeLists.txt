@@ -86,6 +86,25 @@ catch_discover_tests(unit_tests
         TIMEOUT 60
 )
 
+# The end of a close that hangs. A program of its own, which starts itself again as
+# the one that closes; on Windows with a DLL whose exit code never returns.
+add_executable(process_exit_tests core/process_exit_test.cpp)
+target_include_directories(process_exit_tests PRIVATE ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(process_exit_tests PRIVATE rexcore SDL3::SDL3 Catch2::Catch2
+    $<$<BOOL:${WIN32}>:ws2_32>)
+if(WIN32)
+    add_library(process_exit_stuck_dll MODULE core/process_exit_stuck_dll.cpp)
+    add_dependencies(process_exit_tests process_exit_stuck_dll)
+    target_compile_definitions(process_exit_tests PRIVATE
+        STUCK_DLL="$<TARGET_FILE:process_exit_stuck_dll>")
+endif()
+catch_discover_tests(process_exit_tests
+    TEST_PREFIX "unit."
+    PROPERTIES
+        LABELS "unit"
+        TIMEOUT 120
+)
+
 # The wheel's forces, on a made-up device. A program of its own: the test takes
 # in sdl_wheel.cpp whole, with SDL's haptic calls and clock replaced, and so
 # links rexcore itself and no runtime that has a second copy of both.

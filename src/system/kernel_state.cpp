@@ -20,6 +20,7 @@
 #include <rex/logging.h>
 #include <rex/math.h>
 #include <rex/ppc/function.h>
+#include <rex/process_exit.h>
 #include <rex/runtime.h>
 #include <rex/stream.h>
 #include <rex/thread/atomic.h>
@@ -1010,6 +1011,7 @@ void KernelState::TerminateTitle() {
 
   // Retained so a thread that wakes and exits below can't be freed mid-drain.
   std::vector<object_ref<XThread>> target_threads;
+  SetExitStep("the kernel's lock, to list the title's threads");
   {
     auto global_lock = global_critical_region_.Acquire();
     for (auto& [id, thread] : threads_by_id_) {
@@ -1021,11 +1023,13 @@ void KernelState::TerminateTitle() {
 
   // Wake blocked waiters: signal objects (non-alertable waiters) and a bare user
   // callback per target (alertable waits/delays).
+  SetExitStep("the kernel's lock and objects, to wake the title's threads");
   SignalAllWaitableObjects();
   for (auto& thread : target_threads) {
     thread->thread()->QueueUserCallback([] {});
   }
 
+  SetExitStep("waiting for the title's threads");
   WaitForThreadsToExit(target_threads, kCooperativeExitTimeoutMs);
 
   // Stragglers are deliberately left running, never force-killed: TerminateThread
@@ -1033,6 +1037,7 @@ void KernelState::TerminateTitle() {
   // teardown. Window close hard-exits and lets the OS reap them.
 
   // Drop guest threads from the map.
+  SetExitStep("the kernel's lock, to forget the title's threads");
   {
     auto global_lock = global_critical_region_.Acquire();
     for (auto it = threads_by_id_.begin(); it != threads_by_id_.end();) {
