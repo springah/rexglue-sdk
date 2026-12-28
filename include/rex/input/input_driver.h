@@ -91,10 +91,9 @@ class InputDriver {
   // the title's own again after (false). The title's effects and gain are kept.
   virtual void WheelFFHold(uint32_t /*user_index*/, bool /*held*/) {}
 
-  // The process is about to end without tearing anything down (std::_Exit): take
-  // every force off the wheel and let go of its force feedback. Returns within
-  // half a second even if something hangs. From any thread; nothing but the exit
-  // may follow.
+  // The process is about to end without tearing anything down (rex::EndProcess): take
+  // every force off the wheel, let go of its force feedback and stop the pads' rumble. Returns
+  // within half a second even if something hangs. From any thread; nothing but the exit may follow.
   virtual void StopForcesForExit() {}
 
   // Setting the wheel up from a settings screen (rex/input/wheel.h). Safe to

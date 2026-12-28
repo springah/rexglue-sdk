@@ -9,6 +9,7 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <filesystem>
@@ -334,8 +335,12 @@ void SDLInputDriver::StopForcesForExit() {
   if (!WheelReachable(kWheelUserIndex)) {
     return;
   }
+  // From here on the title starts no pad's rumble again (SetState).
+  exiting_.store(true, std::memory_order_release);
   if (std::unique_lock<std::mutex> guard(controllers_mutex_, std::try_to_lock);
-      guard.owns_lock() && !wheel_.has_device()) {
+      guard.owns_lock() && !wheel_.has_device() &&
+      std::none_of(controllers_.begin(), controllers_.end(),
+                   [](const ControllerState& controller) { return controller.sdl != nullptr; })) {
     return;
   }
   // On a thread of its own, and not waited for without end: a title thread may
@@ -351,6 +356,13 @@ void SDLInputDriver::StopForcesForExit() {
       if (std::unique_lock<std::mutex> guard(controllers_mutex_, std::try_to_lock);
           guard.owns_lock()) {
         wheel_.FFClose();
+        // The title's rumble has no end of its own, and a pad may go on with it when
+        // the process is gone. SDL sends nothing to a pad that is still.
+        for (ControllerState& controller : controllers_) {
+          if (controller.sdl) {
+            SDL_RumbleGamepad(controller.sdl, 0, 0, 0);
+          }
+        }
         break;
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -361,7 +373,7 @@ void SDLInputDriver::StopForcesForExit() {
   }).detach();
   std::unique_lock<std::mutex> lock(done->mutex);
   if (!done->wake.wait_for(lock, std::chrono::milliseconds(500), [&] { return done->done; })) {
-    REXLOG_WARN("wheel: the force feedback could not be closed in time before the exit");
+    REXLOG_WARN("input: rumble and force feedback could not be stopped in time before the exit");
   }
 }
 
@@ -612,6 +624,10 @@ X_RESULT SDLInputDriver::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibrat
   auto controller = GetControllerState(user_index);
   if (!controller) {
     return X_ERROR_DEVICE_NOT_CONNECTED;
+  }
+
+  if (exiting_.load(std::memory_order_acquire)) {
+    return X_ERROR_SUCCESS;  // StopForcesForExit has stopped it
   }
 
 #if SDL_VERSION_ATLEAST(2, 0, 9)
