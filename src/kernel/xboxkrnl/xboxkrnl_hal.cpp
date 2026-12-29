@@ -12,8 +12,11 @@
 // Disable warnings about unused parameters for kernel functions
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 
+#include <rex/input/input_system.h>
 #include <rex/kernel/xboxkrnl/private.h>
 #include <rex/logging.h>
+#include <rex/process_exit.h>
+#include <rex/runtime.h>
 #include <rex/hook.h>
 #include <rex/types.h>
 #include <rex/system/kernel_state.h>
@@ -28,10 +31,15 @@ void HalReturnToFirmware_entry(u32 routine) {
   // Routine must be 1 'HalRebootRoutine'
   assert_true(routine == 1);
 
-  // TODO(benvank): diediedie much more gracefully
-  // Not sure how to blast back up the stack in LLVM without exceptions, though.
   REXKRNL_ERROR("Game requested shutdown via HalReturnToFirmware");
-  exit(0);
+  rex::BeginExitWatch(0);
+  rex::SetExitStep("the wheel's forces");
+  if (auto* emulator = REX_KERNEL_STATE()->emulator()) {
+    if (auto* input = static_cast<rex::input::InputSystem*>(emulator->input_system())) {
+      input->StopForcesForExit();
+    }
+  }
+  rex::FlushAndEndProcess(0);
 }
 
 }  // namespace rex::kernel::xboxkrnl
