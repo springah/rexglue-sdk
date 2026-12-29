@@ -120,3 +120,30 @@ catch_discover_tests(wheel_force_tests
         LABELS "unit"
         TIMEOUT 60
 )
+
+# The same as with an SDL that has no word for "endless" on Windows (the work-round
+# in sdl_wheel.cpp), and what the SDL the SDK is built with tells DirectInput.
+add_executable(wheel_force_plain_sdl_tests input/sdl_wheel_force_plain_sdl_test.cpp)
+target_include_directories(wheel_force_plain_sdl_tests PRIVATE ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(wheel_force_plain_sdl_tests PRIVATE rexcore SDL3::SDL3
+    Catch2::Catch2WithMain $<$<BOOL:${WIN32}>:ws2_32>)
+catch_discover_tests(wheel_force_plain_sdl_tests
+    TEST_PREFIX "unit.plain_sdl."
+    PROPERTIES
+        LABELS "unit"
+        TIMEOUT 60
+)
+if(WIN32)
+    add_executable(sdl_dinput_length_tests
+        input/sdl_dinput_length_test.cpp input/sdl_dinput_device.c)
+    # SDL's internal headers, for the C file.
+    target_include_directories(sdl_dinput_length_tests PRIVATE
+        $<TARGET_PROPERTY:SDL3-static,INCLUDE_DIRECTORIES>)
+    target_link_libraries(sdl_dinput_length_tests PRIVATE SDL3::SDL3 Catch2::Catch2WithMain)
+    catch_discover_tests(sdl_dinput_length_tests
+        TEST_PREFIX "unit."
+        PROPERTIES
+            LABELS "unit"
+            TIMEOUT 60
+    )
+endif()

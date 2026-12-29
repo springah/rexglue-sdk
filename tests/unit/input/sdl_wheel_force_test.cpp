@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <map>
+#include <string>
 #include <vector>
 
 namespace made_up {
@@ -25,6 +26,7 @@ struct Played {
   bool playing = false;
   int starts = 0;
   int updates = 0;
+  uint64_t started_ms = 0;
 };
 std::map<int, Played> effects;
 int next_id = 0;
@@ -34,6 +36,7 @@ int wrong_every = 0;          // one that says no by mistake at every n-th quest
 bool starts_do_nothing = false;
 bool start_needs_force = false;  // a start at a size of nothing does nothing
 bool has_status = true;          // it can be asked whether an effect plays
+uint64_t ends_after_ms = 0;      // an effect made without an end has one all the same
 int asked = 0;
 
 SDL_Haptic* const kDevice = reinterpret_cast<SDL_Haptic*>(&next_id);
@@ -73,6 +76,7 @@ bool Run(SDL_Haptic*, int id, Uint32) {
       starts_do_nothing ||
       (start_needs_force && effect.type == SDL_HAPTIC_CONSTANT && effect.constant.level == 0);
   effects[id].playing = effects[id].playing || !of_no_use;
+  effects[id].started_ms = clock_ms;
   ++effects[id].starts;
   return true;
 }
@@ -92,12 +96,21 @@ bool Gain(SDL_Haptic*, int) {
   return true;
 }
 
+// Every type a title uses keeps it in the same place as these do.
+Uint32 LengthOf(const SDL_HapticEffect& effect) {
+  return effect.type == SDL_HAPTIC_CONSTANT ? effect.constant.length : effect.condition.length;
+}
+bool Plays(const Played& played) {
+  return played.playing && (ends_after_ms == 0 || LengthOf(played.effect) != SDL_HAPTIC_INFINITY ||
+                            clock_ms - played.started_ms < ends_after_ms);
+}
+
 // What the hands feel of constant forces now: -100 to 100, + = the rim to the
 // left (a positive level, sdl_wheel.cpp, PushLevel).
 int Felt() {
   int level = 0;
   for (const auto& [id, played] : effects) {
-    if (played.playing && played.effect.type == SDL_HAPTIC_CONSTANT) {
+    if (Plays(played) && played.effect.type == SDL_HAPTIC_CONSTANT) {
       level += played.effect.constant.level;
     }
   }
@@ -123,9 +136,12 @@ int Felt() {
 #include "../../../src/input/sdl/sdl_wheel.cpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <spdlog/sinks/callback_sink.h>
 
 using rex::input::FFEffect;
 using rex::input::FFOperation;
+using rex::input::sdl::kEndlessEnds;
+using rex::input::sdl::kSdlSendsEndless;
 using rex::input::sdl::SDLWheel;
 
 namespace {
@@ -144,6 +160,8 @@ struct Rig {
     made_up::starts_do_nothing = false;
     made_up::start_needs_force = false;
     made_up::has_status = true;
+    // What DirectInput gets for an endless length from an SDL without the patch.
+    made_up::ends_after_ms = kEndlessEnds ? 4294966 : 0;
     made_up::asked = 0;
     Set("wheel_force_feedback_strength", "100");
     Set("wheel_force_feedback_updated_limit", "100");
@@ -489,4 +507,151 @@ TEST_CASE("wheel: a force that was started while forces were held off is there i
   rig.wheel.FFHold(false);
   rig.RallySteps(-95, kSecond);
   CHECK(made_up::Felt() == 75);
+}
+
+// The wheel code of this program is built with the SDK's own SDL, which sends an
+// endless length on Windows (REX_SDL_HAPTIC_ENDLESS). The other program,
+// sdl_wheel_force_plain_sdl_test.cpp, is built as with an SDL that does not.
+TEST_CASE("wheel: which SDL this is", "[wheel]") {
+#if defined(WHEEL_TEST_PLAIN_SDL)
+  CHECK(kEndlessEnds == bool(REX_PLATFORM_WIN32));
+#else
+  CHECK(!kEndlessEnds);
+#endif
+  CHECK((!REX_PLATFORM_LINUX || kSdlSendsEndless));
+}
+
+// Daytona USA, as its six effects are: a push each way, friction, a spring, an
+// inertia, an uncentring spring. All endless, made once. While driving the spring
+// and the inertia play until a push, and the game sends "stop, start" for them
+// every other step.
+TEST_CASE("wheel: the endless effects of a title that starts and stops them stay for hours",
+          "[wheel]") {
+  Rig rig;
+  const auto condition = [](uint32_t id, uint32_t type, int coefficient) {
+    FFEffect effect;
+    effect.id = id;
+    effect.type = type;
+    effect.positive_coefficient = effect.negative_coefficient = coefficient;
+    effect.positive_saturation = effect.negative_saturation = 255;
+    return effect;
+  };
+  FFEffect made[] = {Rig::Push(127, 0xC),
+                     Rig::Push(127, 0x4),
+                     condition(3, rex::input::kFFEffectFriction, 127),
+                     condition(4, rex::input::kFFEffectSpring, 127),
+                     condition(5, rex::input::kFFEffectInertia, -127),
+                     condition(6, rex::input::kFFEffectSpring, -127)};
+  made[1].id = 2;
+  REQUIRE(rig.wheel.FFSetEffects(made, 6));
+  REQUIRE(made_up::effects.size() == 6);
+  const int first = made_up::effects.begin()->first;
+  const auto effect = [first](int id) -> const made_up::Played& {
+    return made_up::effects.at(first + id - 1);
+  };
+  const auto all_endless = [&effect] {
+    for (int id = 1; id <= 6; ++id) {
+      if (made_up::LengthOf(effect(id).effect) != SDL_HAPTIC_INFINITY)
+        return false;
+    }
+    return true;
+  };
+  CHECK(all_endless());
+
+  constexpr int kStart = rex::input::kFFOperationStart, kStop = rex::input::kFFOperationStop;
+  const FFOperation drive[] = {{4, kStop}, {5, kStop}, {4, kStart}, {5, kStart}};
+  const FFOperation push[] = {{4, kStop}, {5, kStop}, {2, kStart}};
+  const FFOperation on[] = {{2, kStop}, {4, kStart}, {5, kStart}};
+
+  // Nearly three hours without touching anything, the gain changing as it does.
+  constexpr int kHour = 36000;  // steps of 100 ms
+  for (int i = 0; i < 3 * kHour - 100; ++i) {
+    made_up::clock_ms += 100;
+    REQUIRE(rig.wheel.FFOperate(drive, 4));
+    if (i % 10 == 0)
+      REQUIRE(rig.wheel.FFSetGain(10 + i / 10 % 3));
+    rex::input::WheelState state;
+    rig.wheel.GetState(&state);
+    REQUIRE(made_up::Plays(effect(4)));
+    REQUIRE(made_up::Plays(effect(5)));
+  }
+  CHECK(all_endless());                      // the updates for the gain as well
+  const int by_hour = kEndlessEnds ? 2 : 0;  // the start after an hour
+  CHECK(effect(4).starts == 1 + by_hour);
+  CHECK(effect(5).starts == 1 + by_hour);
+  CHECK(effect(4).updates > 1000);
+
+  REQUIRE(rig.wheel.FFOperate(push, 3));
+  CHECK(!made_up::Plays(effect(4)));
+  CHECK(made_up::Plays(effect(2)));
+  REQUIRE(rig.wheel.FFOperate(on, 3));
+  CHECK(effect(2).starts == 1);
+  CHECK(effect(4).starts == 2 + by_hour);
+  CHECK(effect(5).starts == 2 + by_hour);
+  for (const int id : {1, 3, 6})
+    CHECK(effect(id).starts == 0);
+  CHECK(made_up::asked == 0);
+}
+
+// SEGA Rally Online Arcade: one force, and nothing but updates.
+TEST_CASE("wheel: an endless force that is only updated stays for hours", "[wheel]") {
+  Rig rig;
+  rig.RallyConnects();
+  CHECK(made_up::LengthOf(Rig::TheEffect().effect) == SDL_HAPTIC_INFINITY);
+  rig.RallySteps(-95, kSecond);
+  const int starts = Rig::TheEffect().starts;
+  constexpr int kHour = 36000;  // steps of 100 ms
+  for (int i = 0; i < 3 * kHour - 100; ++i) {
+    made_up::clock_ms += 100;
+    REQUIRE(rig.wheel.FFUpdateEffect(Rig::Push(i % 2 ? -95 : -90, 0xC)));
+    rex::input::WheelState state;
+    rig.wheel.GetState(&state);
+    REQUIRE(made_up::Felt() >= 70);
+  }
+  CHECK(Rig::TheEffect().starts == starts + (kEndlessEnds ? 2 : 0));
+  CHECK(made_up::LengthOf(Rig::TheEffect().effect) == SDL_HAPTIC_INFINITY);
+}
+
+TEST_CASE("wheel: the log says how an endless force is sent and how often one was started",
+          "[wheel]") {
+  rex::InitLogging();
+  std::vector<std::string> lines;
+  const auto sink = std::make_shared<spdlog::sinks::callback_sink_st>(
+      [&lines](const spdlog::details::log_msg& message) {
+        lines.emplace_back(message.payload.data(), message.payload.size());
+      });
+  rex::AddSink(sink);
+  const auto count = [&lines](const std::string& text) {
+    return std::count_if(lines.begin(), lines.end(), [&text](const std::string& line) {
+      return line.find(text) != std::string::npos;
+    });
+  };
+  {
+    Rig rig;
+    CHECK(count("a force without an end is sent as") == 1);
+    CHECK(count("is sent as endless") == (kSdlSendsEndless ? 1 : 0));
+    CHECK(count("started again after an hour") == (kEndlessEnds ? 1 : 0));
+
+    rig.RallyConnects();
+    rig.RallySteps(-95, 130 * 1000 / 16);
+    CHECK(count("; starts: ") == 0);
+    rig.wheel.FFHold(true);
+    CHECK(count("; starts: 1, the last 130.0 s ago, never more than 130.0 s without one") == 1);
+    rig.wheel.FFHold(false);
+
+    // Dropped after 40 of 60 seconds: one start more.
+    rig.RallySteps(-95, 40 * 1000 / 16);
+    Rig::TheEffect().playing = false;
+    rig.RallySteps(-95, 20 * 1000 / 16);
+    rig.wheel.FFHold(true);
+    CHECK(count("; starts: 2, the last ") == 1);
+    CHECK(count("; starts: ") == 2);
+  }
+  for (const std::string& line : lines) {
+    if (line.find("starts: ") != std::string::npos ||
+        line.find("without an end") != std::string::npos)
+      UNSCOPED_INFO(line);
+  }
+  CHECK(!lines.empty());
+  rex::RemoveSink(sink);
 }

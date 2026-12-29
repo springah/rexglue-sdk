@@ -300,6 +300,21 @@ endif()
 
 add_subdirectory(sdl3)
 
+# SDL gives DirectInput an effect without an end as one of 71.6 minutes. With this
+# patch it is DirectInput's INFINITE, which is what a wheel's driver expects of a
+# racing game. The definition goes with the library that has the change: without
+# it sdl_wheel.cpp works round the end, and the log says which of the two it is.
+if(WIN32)
+    include("${CMAKE_CURRENT_LIST_DIR}/../cmake/rexglue_patched_source.cmake")
+    rexglue_patch_target_source(SDL3-static
+        ROOT "${CMAKE_CURRENT_SOURCE_DIR}/sdl3"
+        FILE src/haptic/windows/SDL_dinputhaptic.c
+        PATCH "${CMAKE_CURRENT_SOURCE_DIR}/patches/sdl3/dinput-haptic-infinite-length.patch"
+        EXPECT "return INFINITE;")
+    target_compile_definitions(SDL3-static INTERFACE
+        $<BUILD_INTERFACE:REX_SDL_HAPTIC_ENDLESS=1>)
+endif()
+
 #=============================================================================
 # DXC API headers (vendored from DirectXShaderCompiler, runtime-loaded)
 #=============================================================================

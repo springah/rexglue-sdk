@@ -1472,14 +1472,22 @@ constexpr uint64_t kAskOnceMoreMs = 100;
 constexpr uint32_t kRepairsInARow = 3;
 constexpr uint64_t kRepairRestMs = 10000;
 
-// SDL's DirectInput code turns a length into microseconds in 32 bits
-// (SDL_dinputhaptic.c, SDL_SYS_ToDIEFFECT: `length * 1000UL`). For
-// SDL_HAPTIC_INFINITY that is 4,294,966,296, 71.6 minutes, and not DirectInput's
-// INFINITE; no length comes out as that, the product being even. So on Windows an
-// effect that has played for an hour is started again, which begins its time
-// anew; one the title updates already after half an hour if there is no force on
-// it just then, so that nothing can be felt.
-constexpr bool kEndlessEnds = REX_PLATFORM_WIN32;
+// SDL's code for Windows turns a length into microseconds in 32 bits: `length *
+// 1000UL`. For SDL_HAPTIC_INFINITY that is 4,294,966,296, 71.6 minutes, and not
+// DirectInput's INFINITE. A wheel that keeps milliseconds in 16 bits may make 35
+// seconds of it. The SDK builds SDL with a patch that sends INFINITE, and defines
+// REX_SDL_HAPTIC_ENDLESS with it (thirdparty/CMakeLists.txt).
+#ifdef REX_SDL_HAPTIC_ENDLESS
+constexpr bool kSdlSendsEndless = true;
+#else
+// (SDL's code for macOS has the same product; nothing is done about it here.)
+constexpr bool kSdlSendsEndless = !REX_PLATFORM_WIN32 && !REX_PLATFORM_MAC;
+#endif
+// Only for a Windows build with an SDL that lacks the patch: an effect that has
+// played for an hour is started again, which begins its time anew; one the title
+// updates already after half an hour if there is no force on it just then, so
+// that nothing can be felt.
+constexpr bool kEndlessEnds = REX_PLATFORM_WIN32 && !kSdlSendsEndless;
 constexpr uint64_t kPlayAgainMs = 60 * 60 * 1000;
 constexpr uint64_t kPlayAgainQuietMs = 30 * 60 * 1000;
 
@@ -1685,8 +1693,12 @@ void SDLWheel::OpenHaptic() {
   if (features & SDL_HAPTIC_AUTOCENTER) {
     SDL_SetHapticAutocenter(haptic, 0);
   }
-  REXLOG_WARN("wheel: force feedback on \"{}\": {} (room for {} effects)", name_,
-              FeatureList(features), SDL_GetMaxHapticEffects(haptic));
+  REXLOG_WARN("wheel: force feedback on \"{}\": {} (room for {} effects); {}", name_,
+              FeatureList(features), SDL_GetMaxHapticEffects(haptic),
+              kSdlSendsEndless ? "a force without an end is sent as endless"
+              : kEndlessEnds   ? "a force without an end is sent as one of 71.6 minutes (this "
+                                 "build's SDL lacks the change) and started again after an hour"
+                               : "a force without an end is sent as one of 71.6 minutes");
   haptic_lost_ = false;
   haptic_retries_ = 0;
   // A wheel plugged back in while the game runs: give it what the game last
@@ -2174,7 +2186,9 @@ void SDLWheel::StartStop(Effect& effect, bool run) {
     SDL_SetError("%s", error.c_str());
   }
   effect.playing = play && ok;
-  effect.started_ms = SDL_GetTicks();
+  if (effect.playing) {
+    MarkStarted(effect, SDL_GetTicks());
+  }
   if (!ok && FFSay(true)) {
     REXLOG_WARN("wheel: force feedback effect {} could not be {}: {}", effect.def.id,
                 play ? "started" : "stopped", SDL_GetError());
@@ -2437,6 +2451,9 @@ bool SDLWheel::FFUpdateEffect(const FFEffect& def) {
     tally_.high = tally_.updates == 0 ? def.magnitude : std::max(tally_.high, def.magnitude);
     ++tally_.updates;
     tally_.sent += found->sent_valid && found->sent_ms != sent_before ? 1 : 0;
+    if (tally_.starts > 0) {
+      tally_.longest_ms = std::max(tally_.longest_ms, now - found->started_ms);
+    }
     if (found->sent_valid && found->sent.type == SDL_HAPTIC_CONSTANT) {
       // PushLevel: a positive level is a push to the left, unless flipped.
       const int level = found->sent.constant.level;
@@ -2472,7 +2489,7 @@ void SDLWheel::KeepUpdatedPlaying(Effect& effect) {
       return;
     }
     effect.start_due = false;
-    effect.started_ms = now;
+    MarkStarted(effect, now);
     effect.ask_ms = now + kAskAfterStartMs;
     effect.said_no = false;
     return;
@@ -2517,19 +2534,38 @@ void SDLWheel::KeepUpdatedPlaying(Effect& effect) {
   SendUpdate(effect, true);
 }
 
+void SDLWheel::MarkStarted(Effect& effect, uint64_t now) {
+  effect.started_ms = now;
+  if (effect.streamed) {
+    ++tally_.starts;
+    tally_.last_start_ms = now;
+  }
+}
+
 void SDLWheel::SayTally() {
   if (tally_.updates > 0 && FFSay(true)) {
+    // A force that died in a race: was it started once, long before, or often?
+    std::string starts;
+    if (tally_.starts > 0) {
+      starts = fmt::format(
+          "; starts: {}, the last {:.1f} s ago, never more than {:.1f} s without one",
+          tally_.starts, static_cast<float>(SDL_GetTicks() - tally_.last_start_ms) / 1000.0f,
+          static_cast<float>(tally_.longest_ms) / 1000.0f);
+    } else if (haptic_) {
+      starts = "; starts: 0";
+    }
     const auto percent = [](int level) { return static_cast<float>(level) / 327.67f; };
     REXLOG_WARN(
         "wheel: force feedback: the game's force while it was let through: {} updates, {} {}, "
         "magnitude {:+} to {:+} of 127; strongest left {:.0f} %, right {:.0f} % of the wheel's "
-        "force (strength {} %, limit {} %); {}",
+        "force (strength {} %, limit {} %); {}{}",
         tally_.updates, tally_.sent, haptic_ ? "sent to the wheel" : "would be sent", tally_.low,
         tally_.high, percent(tally_.left), percent(tally_.right),
         REXCVAR_GET(wheel_force_feedback_strength), REXCVAR_GET(wheel_force_feedback_updated_limit),
         status_said_yes_
             ? fmt::format("dropped by the wheel and started again {} times", tally_.restarts)
-            : std::string("the wheel never said that it plays, so a drop would not be seen"));
+            : std::string("the wheel never said that it plays, so a drop would not be seen"),
+        starts);
   }
   tally_ = Tally{};
 }
@@ -2651,7 +2687,7 @@ void SDLWheel::ResumeHalted(Effect& effect, bool may_reopen) {
   effect.halted = false;
   effect.running = true;
   effect.playing = true;
-  effect.started_ms = now;
+  MarkStarted(effect, now);
   MarkSent(effect, sdl_effect);
 }
 

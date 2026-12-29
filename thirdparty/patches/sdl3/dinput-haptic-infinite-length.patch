@@ -1,0 +1,75 @@
+From 7e26de3797e9da8737f395b4c1df9895843f852b Mon Sep 17 00:00:00 2001
+From: springah <321120+springah@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 08:17:35 +1100
+Subject: [PATCH] Send an infinite haptic effect length to DirectInput as
+ INFINITE
+
+SDL_HAPTIC_INFINITY was multiplied by 1000 like any other length. In 32 bits
+that is 4294966296 microseconds (71.6 minutes), not INFINITE, so an effect that
+was to play until it is stopped had an end.
+
+Ramp effects are left as they are: neither SDL_HAPTIC_RAMP nor DirectInput's
+DIRAMPFORCE supports an infinite duration.
+---
+ src/haptic/windows/SDL_dinputhaptic.c | 20 ++++++++++++++++----
+ 1 file changed, 16 insertions(+), 4 deletions(-)
+
+diff --git a/src/haptic/windows/SDL_dinputhaptic.c b/src/haptic/windows/SDL_dinputhaptic.c
+index fa374e430..9eb04b672 100644
+--- a/src/haptic/windows/SDL_dinputhaptic.c
++++ b/src/haptic/windows/SDL_dinputhaptic.c
+@@ -517,6 +517,18 @@ static DWORD DIGetTriggerButton(Uint16 button)
+     return dwTriggerButton;
+ }
+ 
++/*
++ * Converts an SDL effect length (milliseconds) to a DIEFFECT duration (microseconds).
++ * Not for ramp effects: DirectInput does not accept INFINITE for those.
++ */
++static DWORD DIGetDuration(Uint32 length)
++{
++    if (length == SDL_HAPTIC_INFINITY) {
++        return INFINITE;
++    }
++    return length * 1000UL;
++}
++
+ /*
+  * Sets the direction.
+  */
+@@ -649,7 +661,7 @@ static bool SDL_SYS_ToDIEFFECT(SDL_Haptic *haptic, DIEFFECT *dest,
+         dest->lpvTypeSpecificParams = constant;
+ 
+         // Generics
+-        dest->dwDuration = hap_constant->length * 1000UL; // In microseconds.
++        dest->dwDuration = DIGetDuration(hap_constant->length);
+         dest->dwTriggerButton = DIGetTriggerButton(hap_constant->button);
+         dest->dwTriggerRepeatInterval = hap_constant->interval;
+         dest->dwStartDelay = hap_constant->delay * 1000UL; // In microseconds.
+@@ -693,7 +705,7 @@ static bool SDL_SYS_ToDIEFFECT(SDL_Haptic *haptic, DIEFFECT *dest,
+         dest->lpvTypeSpecificParams = periodic;
+ 
+         // Generics
+-        dest->dwDuration = hap_periodic->length * 1000UL; // In microseconds.
++        dest->dwDuration = DIGetDuration(hap_periodic->length);
+         dest->dwTriggerButton = DIGetTriggerButton(hap_periodic->button);
+         dest->dwTriggerRepeatInterval = hap_periodic->interval;
+         dest->dwStartDelay = hap_periodic->delay * 1000UL; // In microseconds.
+@@ -743,7 +755,7 @@ static bool SDL_SYS_ToDIEFFECT(SDL_Haptic *haptic, DIEFFECT *dest,
+         dest->lpvTypeSpecificParams = condition;
+ 
+         // Generics
+-        dest->dwDuration = hap_condition->length * 1000UL; // In microseconds.
++        dest->dwDuration = DIGetDuration(hap_condition->length);
+         dest->dwTriggerButton = DIGetTriggerButton(hap_condition->button);
+         dest->dwTriggerRepeatInterval = hap_condition->interval;
+         dest->dwStartDelay = hap_condition->delay * 1000UL; // In microseconds.
+@@ -815,7 +827,7 @@ static bool SDL_SYS_ToDIEFFECT(SDL_Haptic *haptic, DIEFFECT *dest,
+         dest->lpvTypeSpecificParams = custom;
+ 
+         // Generics
+-        dest->dwDuration = hap_custom->length * 1000UL; // In microseconds.
++        dest->dwDuration = DIGetDuration(hap_custom->length);
+         dest->dwTriggerButton = DIGetTriggerButton(hap_custom->button);
+         dest->dwTriggerRepeatInterval = hap_custom->interval;
+         dest->dwStartDelay = hap_custom->delay * 1000UL; // In microseconds.

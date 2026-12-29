@@ -320,8 +320,11 @@ class SDLWheel {
   void UpdateDeviceEffects(const char* why, bool always);
   void StartStop(Effect& effect, bool run);
   // Starts an effect that has played for a very long time once more, where the
-  // device would otherwise end it (kEndlessEnds).
+  // device would otherwise end it: only in a build whose SDL sends no endless
+  // length (kEndlessEnds).
   void KeepPlaying();
+  // The device was told to play it, and took it: for its time, and the log.
+  void MarkStarted(Effect& effect, uint64_t now);
   // An effect's present value to the device, if the rate limit allows it now
   // (else at the next update or look at the wheel).
   void SendUpdate(Effect& effect, bool may_reopen);
@@ -388,6 +391,9 @@ class SDLWheel {
     int low = 0, high = 0;    // the title's magnitudes
     int left = 0, right = 0;  // strongest level sent each way, 0..32767
     uint32_t restarts = 0;    // the device said that it was not playing
+    uint32_t starts = 0;      // every start of an updated force, those included
+    uint64_t last_start_ms = 0;
+    uint64_t longest_ms = 0;  // the longest it was updated without a start
   };
   Tally tally_;
   // The device has said of an effect that it plays: only then is its "no" worth
