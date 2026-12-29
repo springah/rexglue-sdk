@@ -38,6 +38,7 @@ bool start_needs_force = false;  // a start at a size of nothing does nothing
 bool has_status = true;          // it can be asked whether an effect plays
 uint64_t ends_after_ms = 0;      // an effect made without an end has one all the same
 int asked = 0;
+uint64_t update_takes_ms = 0;  // a real wheel's update takes time
 
 SDL_Haptic* const kDevice = reinterpret_cast<SDL_Haptic*>(&next_id);
 
@@ -68,6 +69,7 @@ int Create(SDL_Haptic*, const SDL_HapticEffect* effect) {
 bool Update(SDL_Haptic*, int id, const SDL_HapticEffect* effect) {
   effects[id].effect = *effect;
   ++effects[id].updates;
+  clock_ms += update_takes_ms;
   return true;
 }
 bool Run(SDL_Haptic*, int id, Uint32) {
@@ -646,6 +648,14 @@ TEST_CASE("wheel: the log says how an endless force is sent and how often one wa
     rig.wheel.FFHold(true);
     CHECK(count("; starts: 2, the last ") == 1);
     CHECK(count("; starts: ") == 2);
+    rig.wheel.FFHold(false);
+
+    // The clock goes on while the wheel takes the update before the start.
+    made_up::update_takes_ms = 1;
+    rig.RallySteps(-95, kSecond);
+    made_up::update_takes_ms = 0;
+    rig.wheel.FFHold(true);
+    CHECK(count("; starts: 1, the last 1.0 s ago, never more than 1.0 s without one") == 1);
   }
   for (const std::string& line : lines) {
     if (line.find("starts: ") != std::string::npos ||

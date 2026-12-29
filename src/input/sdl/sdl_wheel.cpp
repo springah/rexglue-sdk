@@ -2452,7 +2452,8 @@ bool SDLWheel::FFUpdateEffect(const FFEffect& def) {
     ++tally_.updates;
     tally_.sent += found->sent_valid && found->sent_ms != sent_before ? 1 : 0;
     if (tally_.starts > 0) {
-      tally_.longest_ms = std::max(tally_.longest_ms, now - found->started_ms);
+      // Not `now`: it may have been started since, a millisecond later or more.
+      tally_.longest_ms = std::max(tally_.longest_ms, SDL_GetTicks() - found->started_ms);
     }
     if (found->sent_valid && found->sent.type == SDL_HAPTIC_CONSTANT) {
       // PushLevel: a positive level is a push to the left, unless flipped.
