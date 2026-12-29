@@ -41,9 +41,11 @@ std::atomic<const char*> g_step{"the beginning"};
 // graphics driver keeps some at the lowest priority there is (seen: six, with Vulkan):
 // on a PC whose cores are all busy they got no turn for 6 to 10 seconds, and the
 // process stayed as long, whichever way it was ended. The priority class of the process
-// does not move such threads, so each is raised by itself.
+// does not move such threads, so each is raised by itself. The calling thread is the first:
+// it may have a low priority too, and the others wait for what it does here.
 void HurryAllThreads() {
 #if REX_PLATFORM_WIN32
+  ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
   const HANDLE snapshot = ::CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
   if (snapshot == INVALID_HANDLE_VALUE) {
     return;
