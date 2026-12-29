@@ -43,6 +43,8 @@ target_link_libraries(unit_tests PRIVATE
     rexcodegen
     rexruntime
     Catch2::Catch2WithMain
+    # net_socket_test.cpp calls Winsock itself.
+    $<$<BOOL:${WIN32}>:ws2_32>
 )
 
 # ReXApp is shipped as source for recomp projects, rather than compiled into
