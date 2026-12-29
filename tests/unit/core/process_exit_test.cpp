@@ -111,7 +111,14 @@ struct Outcome {
 };
 
 Outcome Run(const std::string& how, std::chrono::milliseconds patience) {
-  const auto log = std::filesystem::temp_directory_path() / ("rex_process_exit_test.log");
+  // By the process: ctest may run several of these tests at a time, each in one of its own.
+#if REX_PLATFORM_WIN32
+  const auto id = std::to_string(::GetCurrentProcessId());
+#else
+  const auto id = std::to_string(::getpid());
+#endif
+  const auto log =
+      std::filesystem::temp_directory_path() / ("rex_process_exit_test_" + id + ".log");
   std::error_code ec;
   std::filesystem::remove(log, ec);
   Outcome out;
@@ -154,6 +161,8 @@ Outcome Run(const std::string& how, std::chrono::milliseconds patience) {
   out.took = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start);
   std::ifstream in(log);
   out.log.assign(std::istreambuf_iterator<char>(in), {});
+  in.close();
+  std::filesystem::remove(log, ec);
   INFO(how << ": " << out.took.count() << " ms, code " << out.code << "\n" << out.log);
   CHECK(out.log.find("the first line") != std::string::npos);
   return out;
