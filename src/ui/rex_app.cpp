@@ -630,11 +630,9 @@ std::function<void(PathConfig)> ReXApp::MakeResumeCallback() {
     if (shutting_down_.load(std::memory_order_acquire))
       return;
     if (!ConstructRuntime(std::move(paths))) {
-      if (runtime_) {
-        ExitAfterFailedLaunch();
-      }
-      app_context().QuitFromUIThread();
-      return;
+      // Also with no runtime yet (the game folder is gone): leaving through the message
+      // loop, as for a window that was closed, would end the process with code 0.
+      ExitAfterFailedLaunch();
     }
     LaunchModule();
   };
