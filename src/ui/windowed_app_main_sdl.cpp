@@ -19,6 +19,7 @@
 #include <rex/cvar.h>
 #include <rex/logging.h>
 #include <rex/platform.h>
+#include <rex/process_exit.h>
 #include <rex/ui/windowed_app.h>
 #include <rex/ui/windowed_app_context_sdl.h>
 
@@ -68,6 +69,10 @@ int RunWindowedApp(int argc, char** argv) {
 
     result = app->OnInitialize() ? app_context.RunMainMessageLoop() : EXIT_FAILURE;
 
+    // A start that failed comes here, before or after its window was up (a window that is
+    // closed ends the process itself). The callers end it as every other close does.
+    rex::BeginExitWatch(result);
+    rex::SetExitStep("taking the app down after its start failed");
     app->InvokeOnDestroy();
   }
 
@@ -121,13 +126,14 @@ int WINAPI wWinMain(HINSTANCE hinstance, HINSTANCE hinstance_prev, LPWSTR comman
   for (auto& s : utf8_args) {
     argv_ptrs.push_back(s.data());
   }
-  return RunWindowedApp(static_cast<int>(argv_ptrs.size()), argv_ptrs.data());
+  // Not by returning: that would run the exit code of every DLL (see EndProcess).
+  rex::FlushAndEndProcess(RunWindowedApp(static_cast<int>(argv_ptrs.size()), argv_ptrs.data()));
 }
 
 #else
 
 int main(int argc, char* argv[]) {
-  return RunWindowedApp(argc, argv);
+  rex::FlushAndEndProcess(RunWindowedApp(argc, argv));
 }
 
 #endif

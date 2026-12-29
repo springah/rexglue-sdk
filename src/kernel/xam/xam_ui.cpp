@@ -12,6 +12,7 @@
 #include <algorithm>
 
 #include <rex/logging.h>
+#include <rex/process_exit.h>
 #include <rex/runtime.h>
 #include <rex/string.h>
 #include <rex/system/flags.h>
@@ -669,8 +670,12 @@ void XamShowDirtyDiscErrorUI_entry(u32 user_index) {
     REXKRNL_ERROR("===========================================");
   }
   // This is death, and should never return.
-  // TODO(benvanik): cleaner exit.
-  exit(1);
+  rex::BeginExitWatch(1);
+  rex::SetExitStep("the wheel's forces");
+  if (auto* input = static_cast<rex::input::InputSystem*>(emulator->input_system())) {
+    input->StopForcesForExit();
+  }
+  rex::FlushAndEndProcess(1);
 }
 
 u32 XamShowPartyUI_entry(u32 r3, u32 r4) {
