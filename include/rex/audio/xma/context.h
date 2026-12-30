@@ -256,6 +256,13 @@ class XmaContext {
   void ClearLocked(XMA_CONTEXT_DATA* data);
   void ResetDecoderState();
 
+  // The chip keeps what it carries from one frame to the next in the title's work
+  // buffer, and a title that uses a voice again without releasing or clearing the
+  // context zeroes that buffer to drop it. The decoder's own state is elsewhere, so
+  // each decode leaves a mark there: a mark that is gone means the state goes too.
+  void MarkWorkBuffer(const XMA_CONTEXT_DATA& data);
+  bool WasWorkBufferZeroed(const XMA_CONTEXT_DATA& data) const;
+
   memory::RingBuffer PrepareOutputRingBuffer(XMA_CONTEXT_DATA* data);
   int PrepareDecoder(int sample_rate, bool is_two_channel);
   void PreparePacket(uint32_t frame_size, uint32_t frame_padding);
@@ -306,6 +313,10 @@ class XmaContext {
   bool carry_valid_ = false;
   uint8_t pending_output_limit_ = 0;
   uint8_t pending_start_skip_ = 0;
+
+  // The title's work buffer holds the mark of a decode since the last reset.
+  static constexpr uint32_t kWorkBufferMark = 0x584D4131;
+  bool work_buffer_marked_ = false;
 };
 
 }  // namespace rex::audio

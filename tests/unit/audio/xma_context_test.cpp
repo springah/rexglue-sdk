@@ -144,6 +144,10 @@ class Voice {
     context_.set_is_allocated(true);
   }
 
+  // What a title does to a voice it uses again: zeroes the chip's work buffer, and later hands
+  // over new buffers. The context is neither released nor cleared.
+  void ZeroWorkBuffer() { std::memset(memory_.TranslateVirtual(work_address_), 0, 256); }
+
   void Start(const Packet& packet, const Loop& loop = {}) {
     std::memcpy(memory_.TranslateVirtual(input_address_), packet.data.data(), packet.data.size());
     std::memset(memory_.TranslateVirtual(output_address_), 0x5A,
@@ -155,6 +159,9 @@ class Voice {
     data.input_buffer_read_offset = XmaContext::kBitsPerPacketHeader;
     data.current_buffer = 0;
     data.output_buffer_ptr = memory_.GetPhysicalAddress(output_address_);
+    data.output_buffer_read_offset = 0;
+    data.output_buffer_write_offset = 0;
+    data.work_buffer_ptr = memory_.GetPhysicalAddress(work_address_);
     data.output_buffer_block_count = kBlocks;
     data.output_buffer_valid = 1;
     data.subframe_decode_count = 4;
@@ -206,6 +213,7 @@ class Voice {
   uint32_t context_address_ = AllocPhysical(4096);
   uint32_t input_address_ = AllocPhysical(4096);
   uint32_t output_address_ = AllocPhysical(4096);
+  uint32_t work_address_ = AllocPhysical(4096);
   XmaContext context_;
 };
 
@@ -289,6 +297,61 @@ TEST_CASE("xma: nothing of the last sound is left in a recycled context", "[xma]
   const std::vector<int16_t> played = voice.Play();
   CHECK(played.size() == 2 * kFrameSamples);
   CHECK(Peak(played) == 0);
+}
+
+TEST_CASE("xma: nothing of the last sound is left when the title zeroes the work buffer", "[xma]") {
+  Voice voice;
+  voice.ZeroWorkBuffer();
+  voice.Start(Packet({kNoise, kNoise, kNoise}));
+  REQUIRE(Peak(voice.Play()) > 1000);
+
+  voice.ZeroWorkBuffer();
+  voice.Start(Packet({kSilence, kSilence, kSilence}));
+  const std::vector<int16_t> played = voice.Play();
+  CHECK(played.size() == 2 * kFrameSamples);
+  CHECK(Peak(played) == 0);
+}
+
+TEST_CASE("xma: a loop left in the middle does not cut the next sound", "[xma]") {
+  // One Work takes the four frames up to the loop's end: the end's limit and the skip at the
+  // loop's start are still to come, and samples are left over.
+  const Packet looped({kNoise, kNoise, kNoise, kNoise, kNoise});
+  Voice voice;
+  voice.ZeroWorkBuffer();
+  voice.Start(looped, {.start = looped.offsets[1],
+                       .end = looped.offsets[3],
+                       .count = 255,
+                       .subframe_end = 1,
+                       .subframe_skip = 2});
+  voice.Work();
+  REQUIRE(voice.data().input_buffer_read_offset == looped.offsets[1]);
+
+  voice.ZeroWorkBuffer();
+  const std::vector<Frame> frames = {kSilence, kNoise, kSilence, kSilence};
+  voice.Start(Packet(frames));
+  const std::vector<int16_t> played = voice.Play();
+  const std::vector<int16_t> reference = Reference(frames);
+  REQUIRE(played.size() == (frames.size() - 1) * kFrameSamples);
+  CHECK(Same(played, std::span(reference).subspan(kStartPadding, played.size())));
+}
+
+TEST_CASE("xma: a sound handed over in parts goes on without a gap", "[xma]") {
+  // The title leaves the work buffer alone between two packets of one sound.
+  const std::vector<Frame> first = {kNoise, kSilence, kNoise};
+  const std::vector<Frame> second = {kNoise, kSilence, kSilence};
+  Voice voice;
+  voice.ZeroWorkBuffer();
+  voice.Start(Packet(first));
+  std::vector<int16_t> played = voice.Play();
+  voice.Start(Packet(second));
+  const std::vector<int16_t> rest = voice.Play();
+  played.insert(played.end(), rest.begin(), rest.end());
+
+  std::vector<Frame> all = first;
+  all.insert(all.end(), second.begin(), second.end());
+  const std::vector<int16_t> reference = Reference(all);
+  REQUIRE(played.size() == (all.size() - 1) * kFrameSamples);
+  CHECK(Same(played, std::span(reference).subspan(kStartPadding, played.size())));
 }
 
 TEST_CASE("xma: an output buffer nothing was written to is not a full one", "[xma]") {

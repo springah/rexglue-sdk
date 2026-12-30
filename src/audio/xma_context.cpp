@@ -104,6 +104,10 @@ bool XmaContext::Work() {
   XMA_CONTEXT_DATA data(context_ptr);
   const XMA_CONTEXT_DATA initial_data = data;
 
+  if (WasWorkBufferZeroed(data)) {
+    ResetDecoderState();
+  }
+
   if (!data.output_buffer_valid) {
     return true;
   }
@@ -217,6 +221,19 @@ void XmaContext::ResetDecoderState() {
   current_frame_remaining_subframes_ = 0;
   loop_frame_output_limit_ = 0;
   loop_start_skip_pending_ = false;
+  work_buffer_marked_ = false;
+}
+
+void XmaContext::MarkWorkBuffer(const XMA_CONTEXT_DATA& data) {
+  if (data.work_buffer_ptr) {
+    memory::store<uint32_t>(memory()->TranslatePhysical(data.work_buffer_ptr), kWorkBufferMark);
+    work_buffer_marked_ = true;
+  }
+}
+
+bool XmaContext::WasWorkBufferZeroed(const XMA_CONTEXT_DATA& data) const {
+  return work_buffer_marked_ && data.work_buffer_ptr &&
+         memory::load<uint32_t>(memory()->TranslatePhysical(data.work_buffer_ptr)) == 0;
 }
 
 void XmaContext::Disable() {
@@ -675,6 +692,7 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
   }
   PreparePacket(packet_info.current_frame_size_, padding_start);
   const bool decoded = DecodePacket(av_context_, av_packet_, av_frame_);
+  MarkWorkBuffer(*data);
   if (decoded) {
     ConvertFrame(reinterpret_cast<const uint8_t**>(&av_frame_->data), bool(data->is_stereo),
                  decoded_frame_.data());
