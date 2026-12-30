@@ -29,8 +29,10 @@ struct TempProject {
   }
   ~TempProject() { fs::remove_all(root); }
 
+  // The bytes as given, as the tool itself writes the file: text mode would turn
+  // "\n" into "\r\n" on Windows.
   void writeRexglueCmake(const std::string& content) const {
-    std::ofstream f(root / "generated" / "rexglue.cmake");
+    std::ofstream f(root / "generated" / "rexglue.cmake", std::ios::binary);
     f << content;
   }
 
