@@ -232,10 +232,14 @@ void ConsoleDialog::ExecuteCommand(std::string_view cmd) {
   }
 
   // Has args, non-command: set.
-  if (rex::cvar::SetFlagByName(name, args)) {
-    AddLocal(spdlog::level::info, "[console] " + name + " = " + args);
+  // SetFlagByName keeps the value of a name nobody has registered yet and says true.
+  if (!rex::cvar::SetFlagByName(name, args)) {
+    AddLocal(spdlog::level::warn, "[console] value not accepted: " + name + " = " + args);
+  } else if (!info) {
+    AddLocal(spdlog::level::warn,
+             "[console] unknown cvar: " + name + " (kept in case a module registers it)");
   } else {
-    AddLocal(spdlog::level::warn, "[console] unknown cvar: " + name);
+    AddLocal(spdlog::level::info, "[console] " + name + " = " + args);
   }
   scroll_to_bottom_ = true;
 }
