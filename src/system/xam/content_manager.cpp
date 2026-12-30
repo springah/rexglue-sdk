@@ -20,12 +20,20 @@
 #include <rex/filesystem/devices/host_path_device.h>
 #include <rex/filesystem/devices/stfs_container_device.h>
 #include <rex/logging/macros.h>
+#include <rex/platform.h>
 #include <rex/string.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/xam/content_device.h>
 #include <rex/system/xam/content_manager.h>
 #include <rex/system/xfile.h>
 #include <rex/system/xobject.h>
+#include <rex/thread.h>
+
+#if REX_PLATFORM_WIN32
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace rex {
 namespace system {
@@ -420,7 +428,52 @@ static void RemoveEmptyFolders(std::filesystem::path folder) {
   }
 }
 
+// Whether another program's use of `path` lets it be deleted; for a folder, only the folder.
+static bool CanDelete(const std::filesystem::path& path) {
+#if REX_PLATFORM_WIN32
+  const HANDLE handle = CreateFileW(
+      path.c_str(), DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  if (handle == INVALID_HANDLE_VALUE) {
+    return false;
+  }
+  CloseHandle(handle);
+  return true;
+#else
+  // Use does not matter, but whether the folder it is in can be written to.
+  return access(path.parent_path().c_str(), W_OK | X_OK) == 0;
+#endif
+}
+
+bool ContentManager::CanDeleteContent(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data) {
+  auto global_lock = global_critical_region_.Acquire();
+  const auto package_path = ResolvePackagePath(xuid, data);
+  std::error_code ec;
+  auto it = std::filesystem::recursive_directory_iterator(package_path, ec);
+  for (; !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+    if (!CanDelete(it->path())) {
+      return false;
+    }
+  }
+  return !ec && CanDelete(package_path);
+}
+
 bool ContentManager::SetContentAside(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data) {
+  // Many programs that look at a new file hold it for a moment only. The lock is not held in
+  // between: the whole title may be waiting for it.
+  constexpr int kTries = 4;
+  for (int i = 0; i < kTries; ++i) {
+    if (i) {
+      rex::thread::Sleep(std::chrono::milliseconds(50));
+    }
+    if (TrySetContentAside(xuid, data)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool ContentManager::TrySetContentAside(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data) {
   auto global_lock = global_critical_region_.Acquire();
   const auto package_path = ResolvePackagePath(xuid, data);
   const auto aside_path = ResolveSetAsidePath(xuid, data);

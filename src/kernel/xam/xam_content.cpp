@@ -155,15 +155,21 @@ u32 xeXamContentCreate(u32 user_index, mapped_string root_name, mapped_void cont
     X_RESULT result = X_ERROR_INVALID_PARAMETER;
     kDispositionState disposition = kDispositionState::Unknown;
     bool set_aside = false;
-    // New content in place of the old: the old is deleted only once the new is there. With a file
-    // in use by another program it stays, whole, and the title gets it to write to.
+    // New content in place of the old: the old is deleted only once the new is there. Where it
+    // cannot be moved (a file in use, another drive) it is deleted first, if all of it can be. If
+    // not, it stays, whole, and the title gets it to write to.
     const auto replace = [&] {
       if (content_manager->IsContentOpen(content_data)) {
         result = X_ERROR_ACCESS_DENIED;
         return;
       }
       set_aside = content_manager->SetContentAside(xuid, content_data);
-      disposition = set_aside ? kDispositionState::Create : kDispositionState::Open;
+      const bool gone =
+          set_aside || (content_manager->CanDeleteContent(xuid, content_data) &&
+                        content_manager->DeleteContent(xuid, content_data) == X_ERROR_SUCCESS);
+      disposition = gone || !content_manager->ContentExists(xuid, content_data)
+                        ? kDispositionState::Create
+                        : kDispositionState::Open;
     };
     switch (flags & 0xF) {
       case 1:  // CREATE_NEW

@@ -169,6 +169,9 @@ class ContentManager {
   bool SetContentAside(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data);
   void RestoreContentSetAside(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data);
   void DeleteContentSetAside(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data);
+  // For content that cannot be moved: whether all of it could be deleted now. DeleteContent stops
+  // at the first file it cannot delete, with those before it gone.
+  bool CanDeleteContent(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data);
 
   X_RESULT UnmountContent(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data);
   X_RESULT UnmountAndDeleteContent(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data);
@@ -191,6 +194,8 @@ class ContentManager {
   X_RESULT InstallContent(const std::filesystem::path& package_path);
 
  private:
+  bool TrySetContentAside(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data);
+
   std::filesystem::path ResolvePackageRoot(uint64_t xuid, XContentType content_type,
                                            uint32_t title_id = -1);
   std::filesystem::path ResolvePackagePath(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data);

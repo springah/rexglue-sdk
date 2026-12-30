@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -196,6 +197,16 @@ void WithOldSave(const std::function<void(Title&)>& body) {
   fs::remove_all(root, ec);
 }
 
+#if REX_PLATFORM_WIN32
+// Another program that reads a file and lets others do what `share` says.
+HANDLE Hold(const fs::path& file, DWORD share) {
+  const HANDLE handle =
+      ::CreateFileW(file.c_str(), GENERIC_READ, share, nullptr, OPEN_EXISTING, 0, nullptr);
+  REQUIRE(handle != INVALID_HANDLE_VALUE);
+  return handle;
+}
+#endif
+
 void CheckOldSaveIsWhole(const Title& title) {
   for (const char* name : {"one", "two", "three"}) {
     CHECK(Get(title.save() / name) == std::string("old ") + name);
@@ -268,35 +279,110 @@ TEST_CASE("xam content: a save set aside comes back, or is deleted", "[xam][cont
 // Elsewhere a file in use can be deleted, and its folder moved.
 TEST_CASE("xam content: a save with a file in use is not lost, and can be saved to",
           "[xam][content]") {
-  // As a backup program holds it, and as one that lets others delete it.
-  for (const DWORD share : {FILE_SHARE_READ | FILE_SHARE_WRITE,
-                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE}) {
-    for (const uint32_t flags : {kCreateAlways, kTruncateExisting}) {
-      WithOldSave([share, flags](Title& title) {
-        const HANDLE held = ::CreateFileW((title.save() / "two").c_str(), GENERIC_READ, share,
-                                          nullptr, OPEN_EXISTING, 0, nullptr);
-        REQUIRE(held != INVALID_HANDLE_VALUE);
-        CHECK(title.Create("save", flags) == X_ERROR_SUCCESS);
-        CHECK(title.disposition == kOpened);
-        CheckOldSaveIsWhole(title);
-        CHECK_FALSE(fs::exists(title.parent() / "Replaced"));
-        // The title can write its new save.
-        Put(title.save() / "two", "new two");
-        CHECK(Get(title.save() / "two") == "new two");
-        CHECK(title.listed() == 1);
-        ::CloseHandle(held);
-        CHECK(title.Close("save") == X_ERROR_SUCCESS);
+  // Held by a program that does not let others delete it.
+  for (const uint32_t flags : {kCreateAlways, kTruncateExisting}) {
+    WithOldSave([flags](Title& title) {
+      const HANDLE held = Hold(title.save() / "two", FILE_SHARE_READ | FILE_SHARE_WRITE);
+      CHECK(title.Create("save", flags) == X_ERROR_SUCCESS);
+      CHECK(title.disposition == kOpened);
+      CheckOldSaveIsWhole(title);
+      CHECK_FALSE(fs::exists(title.parent() / "Replaced"));
+      // The title can write its new save.
+      Put(title.save() / "two", "new two");
+      CHECK(Get(title.save() / "two") == "new two");
+      CHECK(title.listed() == 1);
+      ::CloseHandle(held);
+      CHECK(title.Close("save") == X_ERROR_SUCCESS);
 
-        // The next one replaces it.
-        CHECK(title.Create("save", flags) == X_ERROR_SUCCESS);
-        CHECK(title.disposition == kCreated);
-        CHECK(fs::is_empty(title.save()));
-        CHECK(title.Close("save") == X_ERROR_SUCCESS);
-      });
-    }
+      // The next one replaces it.
+      CHECK(title.Create("save", flags) == X_ERROR_SUCCESS);
+      CHECK(title.disposition == kCreated);
+      CHECK(fs::is_empty(title.save()));
+      CHECK(title.Close("save") == X_ERROR_SUCCESS);
+    });
   }
 }
+
+TEST_CASE("xam content: a file in use that may be deleted does not keep the old save",
+          "[xam][content]") {
+  // The folder cannot be moved, but everything in it can be deleted.
+  for (const uint32_t flags : {kCreateAlways, kTruncateExisting}) {
+    WithOldSave([flags](Title& title) {
+      const HANDLE held =
+          Hold(title.save() / "two", FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+      CHECK(title.Create("save", flags) == X_ERROR_SUCCESS);
+      CHECK(title.disposition == kCreated);
+      CHECK(fs::is_empty(title.save()));
+      CHECK(title.listed() == 1);
+      CHECK(title.Close("save") == X_ERROR_SUCCESS);
+      ::CloseHandle(held);
+      CHECK_FALSE(fs::exists(title.parent() / "Replaced"));
+    });
+  }
+}
+
+TEST_CASE("xam content: a file in use for a moment does not keep the old save", "[xam][content]") {
+  WithOldSave([](Title& title) {
+    const HANDLE held = Hold(title.save() / "two", FILE_SHARE_READ | FILE_SHARE_WRITE);
+    const auto start = std::chrono::steady_clock::now();
+    std::chrono::steady_clock::duration held_for{};
+    std::thread lets_go([&] {
+      std::this_thread::sleep_for(std::chrono::milliseconds(30));
+      ::CloseHandle(held);
+      held_for = std::chrono::steady_clock::now() - start;
+    });
+    CHECK(title.Create("save", kCreateAlways) == X_ERROR_SUCCESS);
+    lets_go.join();
+    if (held_for < std::chrono::milliseconds(100)) {
+      CHECK(title.disposition == kCreated);
+      CHECK(fs::is_empty(title.save()));
+    } else {
+      WARN("the PC is too busy: the file was held for longer than a moment");
+    }
+    CHECK(title.Close("save") == X_ERROR_SUCCESS);
+  });
+}
 #endif
+
+TEST_CASE("xam content: a save that can never be moved is replaced all the same",
+          "[xam][content]") {
+  SECTION("something is in the way") {
+    // Stands in for saves on another drive where there is none: the move fails each time, though
+    // for another reason, and deleting works.
+    WithOldSave([](Title& title) {
+      Put(title.parent() / "Replaced", "not a folder");
+      CHECK(title.Create("save", kCreateAlways) == X_ERROR_SUCCESS);
+      CHECK(title.disposition == kCreated);
+      CHECK(fs::is_empty(title.save()));
+      CHECK(title.Close("save") == X_ERROR_SUCCESS);
+      CHECK(Get(title.parent() / "Replaced") == "not a folder");
+    });
+  }
+  SECTION("the saves are on another drive") {
+    const char* other_drive = std::getenv("REX_TEST_OTHER_DRIVE");
+    if (!other_drive) {
+      SKIP("needs REX_TEST_OTHER_DRIVE, a folder on another drive than the temp folder");
+    }
+    WithOldSave([other_drive](Title& title) {
+      const fs::path type = title.save().parent_path();
+      const fs::path other = fs::path(other_drive) / "rexglue_content_create_other_drive";
+      fs::copy(type, other, fs::copy_options::recursive);
+      fs::remove_all(type);
+      fs::create_directory_symlink(other, type);
+      CheckOldSaveIsWhole(title);
+      std::error_code ec;
+      fs::rename(title.save(), title.parent() / "moved", ec);
+      CHECK(ec);
+
+      CHECK(title.Create("save", kCreateAlways) == X_ERROR_SUCCESS);
+      CHECK(title.disposition == kCreated);
+      CHECK(fs::is_empty(title.save()));
+      CHECK(title.Close("save") == X_ERROR_SUCCESS);
+      fs::remove(type);
+      fs::remove_all(other);
+    });
+  }
+}
 
 TEST_CASE("xam content: whether a save is open is asked under the lock", "[xam][content]") {
   WithOldSave([](Title&) {
