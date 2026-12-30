@@ -132,8 +132,14 @@ bool XmaContext::Work() {
     return true;
   }
 
+  // The first frame of a stream gives nothing yet (see Decode). A buffer nothing was
+  // written to has equal offsets, as a full one has, but is not full.
+  const int32_t free_blocks = remaining_subframe_blocks_in_output_buffer_;
+  bool first_frame = false;
   while (remaining_subframe_blocks_in_output_buffer_ >= minimum_subframe_decode_count) {
+    const bool had_carry = carry_valid_;
     Decode(&data);
+    first_frame |= !had_carry && carry_valid_;
     Consume(&output_rb, &data);
 
     if (!data.IsAnyInputBufferValid() || data.error_status == 4) {
@@ -143,7 +149,9 @@ bool XmaContext::Work() {
 
   data.output_buffer_write_offset = output_rb.write_offset() / kOutputBytesPerBlock;
 
-  if (output_rb.empty()) {
+  const bool only_first_frame =
+      first_frame && remaining_subframe_blocks_in_output_buffer_ == free_blocks;
+  if (output_rb.empty() && !only_first_frame) {
     data.output_buffer_valid = 0;
   }
 

@@ -156,3 +156,23 @@ target_sources(unit_tests PRIVATE
     core/filesystem_test.cpp
     core/vfs_overwrite_test.cpp
 )
+# A program of its own: it needs a guest memory, and FFmpeg to compare with.
+add_executable(xma_context_tests audio/xma_context_test.cpp)
+target_include_directories(xma_context_tests PRIVATE ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(xma_context_tests PRIVATE rexruntime libavcodec libavutil
+    Catch2::Catch2WithMain)
+set_target_properties(xma_context_tests PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY $<TARGET_FILE_DIR:rexruntime>
+)
+if(UNIX AND NOT APPLE)
+    set_target_properties(xma_context_tests PROPERTIES
+        INSTALL_RPATH "$ORIGIN"
+        BUILD_WITH_INSTALL_RPATH ON
+    )
+endif()
+catch_discover_tests(xma_context_tests
+    TEST_PREFIX "unit."
+    PROPERTIES
+        LABELS "unit"
+        TIMEOUT 60
+)
