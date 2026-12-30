@@ -136,15 +136,10 @@ bool XmaContext::Work() {
     return true;
   }
 
-  // The first frame of a stream gives nothing yet (see Decode). A buffer nothing was
-  // written to has equal offsets, as a full one has, but is not full.
-  const int32_t free_blocks = remaining_subframe_blocks_in_output_buffer_;
-  bool first_frame = false;
+  bool wrote_any = false;
   while (remaining_subframe_blocks_in_output_buffer_ >= minimum_subframe_decode_count) {
-    const bool had_carry = carry_valid_;
     Decode(&data);
-    first_frame |= !had_carry && carry_valid_;
-    Consume(&output_rb, &data);
+    wrote_any |= Consume(&output_rb, &data) > 0;
 
     if (!data.IsAnyInputBufferValid() || data.error_status == 4) {
       break;
@@ -153,9 +148,9 @@ bool XmaContext::Work() {
 
   data.output_buffer_write_offset = output_rb.write_offset() / kOutputBytesPerBlock;
 
-  const bool only_first_frame =
-      first_frame && remaining_subframe_blocks_in_output_buffer_ == free_blocks;
-  if (output_rb.empty() && !only_first_frame) {
+  // Equal offsets are a full buffer only if something was written: a stream's first frame
+  // (see Decode), one that does not decode and a packet without any give nothing.
+  if (wrote_any && output_rb.empty()) {
     data.output_buffer_valid = 0;
   }
 
@@ -447,9 +442,9 @@ void XmaContext::StoreContextMerged(const XMA_CONTEXT_DATA& data,
   fresh.Store(context_ptr);
 }
 
-void XmaContext::Consume(memory::RingBuffer* output_rb, const XMA_CONTEXT_DATA* data) {
+uint8_t XmaContext::Consume(memory::RingBuffer* output_rb, const XMA_CONTEXT_DATA* data) {
   if (!current_frame_remaining_subframes_) {
-    return;
+    return 0;
   }
 
   if (loop_frame_output_limit_ > 0) {
@@ -460,7 +455,7 @@ void XmaContext::Consume(memory::RingBuffer* output_rb, const XMA_CONTEXT_DATA* 
       remaining_subframe_blocks_in_output_buffer_ -= data->output_buffer_padding;
       current_frame_remaining_subframes_ = 0;
       loop_frame_output_limit_ = 0;
-      return;
+      return 0;
     }
   }
 
@@ -491,6 +486,7 @@ void XmaContext::Consume(memory::RingBuffer* output_rb, const XMA_CONTEXT_DATA* 
 
   remaining_subframe_blocks_in_output_buffer_ -= subframes_to_write + headroom;
   current_frame_remaining_subframes_ -= subframes_to_write;
+  return static_cast<uint8_t>(subframes_to_write);
 }
 
 int XmaContext::PrepareDecoder(int sample_rate, bool is_two_channel) {

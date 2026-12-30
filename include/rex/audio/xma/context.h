@@ -251,7 +251,8 @@ class XmaContext {
   uint8_t* GetCurrentInputBuffer(XMA_CONTEXT_DATA* data);
 
   void Decode(XMA_CONTEXT_DATA* data);
-  void Consume(memory::RingBuffer* output_rb, const XMA_CONTEXT_DATA* data);
+  // Returns the number of blocks it wrote.
+  uint8_t Consume(memory::RingBuffer* output_rb, const XMA_CONTEXT_DATA* data);
   void UpdateLoopStatus(XMA_CONTEXT_DATA* data);
   void ClearLocked(XMA_CONTEXT_DATA* data);
   void ResetDecoderState();

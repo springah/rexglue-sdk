@@ -43,6 +43,9 @@ struct Frame {
 constexpr Frame kSilence = {31, {0x00, 0x3E}};
 constexpr Frame kNoise = {88, {0x00, 0xB0, 0xA6, 0x57, 0x66, 0x52, 0xCE, 0x61, 0xC4, 0x61, 0xFE}};
 
+// One the decoder gives nothing for.
+constexpr Frame kBroken = {88, {0x00, 0xB1, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE}};
+
 void PutBit(uint8_t* data, uint32_t offset, bool value) {
   const auto mask = static_cast<uint8_t>(0x80u >> (offset & 7));
   data[offset >> 3] =
@@ -171,6 +174,18 @@ class Voice {
     data.loop_count = loop.count;
     data.loop_subframe_end = loop.subframe_end;
     data.loop_subframe_skip = loop.subframe_skip;
+    data.Store(memory_.TranslateVirtual(context_address_));
+  }
+
+  void SetSampleRate(uint32_t sample_rate) {
+    XMA_CONTEXT_DATA data = this->data();
+    data.sample_rate = sample_rate;
+    data.Store(memory_.TranslateVirtual(context_address_));
+  }
+
+  void SetOutputBlocks(uint32_t blocks) {
+    XMA_CONTEXT_DATA data = this->data();
+    data.output_buffer_block_count = blocks;
     data.Store(memory_.TranslateVirtual(context_address_));
   }
 
@@ -356,10 +371,42 @@ TEST_CASE("xma: a sound handed over in parts goes on without a gap", "[xma]") {
 
 TEST_CASE("xma: an output buffer nothing was written to is not a full one", "[xma]") {
   Voice voice;
-  voice.Start(Packet({kSilence}));
+  SECTION("the first frame of a sound") {
+    voice.Start(Packet({kSilence}));
+  }
+  SECTION("a frame that does not decode") {
+    voice.Start(Packet({kBroken}));
+  }
+  SECTION("a frame that does not decode, in mid-sound") {
+    voice.Start(Packet({kNoise, kNoise, kNoise}));
+    voice.Play();
+    voice.Start(Packet({kBroken}));
+  }
+  SECTION("a packet with no frame") {
+    voice.Start(Packet({}));
+  }
+  SECTION("another sample rate in mid-sound") {
+    voice.Start(Packet({kNoise, kNoise, kNoise}));
+    voice.Play();
+    voice.Start(Packet({kNoise}));
+    voice.SetSampleRate(2);
+  }
+  SECTION("no input") {
+    voice.Start(Packet({kSilence}));
+    voice.Work();
+  }
   voice.Work();
   const XMA_CONTEXT_DATA data = voice.data();
   CHECK(data.input_buffer_0_valid == 0);
   CHECK(data.output_buffer_write_offset == 0);
   CHECK(data.output_buffer_valid == 1);
+}
+
+TEST_CASE("xma: an output buffer that was filled to the last block is a full one", "[xma]") {
+  Voice voice;
+  voice.Start(Packet({kNoise, kNoise, kNoise, kNoise, kNoise, kNoise}));
+  voice.SetOutputBlocks(12);
+  voice.Work();
+  CHECK(voice.data().output_buffer_write_offset == 0);
+  CHECK(voice.data().output_buffer_valid == 0);
 }
