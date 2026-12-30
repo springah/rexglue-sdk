@@ -14,6 +14,8 @@
 
 #include <rex/cvar.h>
 
+#include "test_temp_path.h"
+
 // Test cvars
 REXCVAR_DEFINE_BOOL(test_bool_flag, false, "Test", "Test boolean flag");
 REXCVAR_DEFINE_INT32(test_int32_flag, 42, "Test", "Test int32 flag");
@@ -186,8 +188,7 @@ TEST_CASE("cvar GetFlagInfo returns metadata", "[cvar]") {
 }
 
 TEST_CASE("cvar TOML config loading", "[cvar]") {
-  auto temp_dir = std::filesystem::temp_directory_path();
-  auto config_path = temp_dir / "test_config.toml";
+  auto config_path = UniqueTempPath("test_config").concat(".toml");
 
   SECTION("Load flat config") {
     std::ofstream file(config_path);
@@ -211,7 +212,7 @@ TEST_CASE("cvar TOML config loading", "[cvar]") {
   }
 
   SECTION("Nonexistent config is handled gracefully") {
-    auto missing = temp_dir / "nonexistent.toml";
+    auto missing = UniqueTempPath("nonexistent").concat(".toml");
     rex::cvar::LoadConfig(missing);
   }
 }
@@ -219,7 +220,7 @@ TEST_CASE("cvar TOML config loading", "[cvar]") {
 TEST_CASE("cvar config replays values for flags registered after loading", "[cvar]") {
   rex::cvar::testing::ResetAllForTesting();
 
-  auto config_path = std::filesystem::temp_directory_path() / "test_deferred_cvar.toml";
+  auto config_path = UniqueTempPath("test_deferred_cvar").concat(".toml");
   {
     std::ofstream file(config_path);
     file << "test_deferred_flag = \"F10\"\n";
@@ -570,8 +571,7 @@ TEST_CASE("cvar SerializeToTOML with category filter", "[cvar]") {
 TEST_CASE("cvar SaveConfig", "[cvar]") {
   rex::cvar::testing::ResetAllForTesting();
 
-  auto temp_dir = std::filesystem::temp_directory_path();
-  auto save_path = temp_dir / "test_save_config.toml";
+  auto save_path = UniqueTempPath("test_save_config").concat(".toml");
 
   // Clean up any existing file
   std::filesystem::remove(save_path);
@@ -608,6 +608,8 @@ TEST_CASE("cvar SaveConfig", "[cvar]") {
     rex::cvar::testing::ResetAllForTesting();
     rex::cvar::SaveConfig(save_path);
     // Either file doesn't exist or is minimal (just header comment)
+
+    std::filesystem::remove(save_path);
   }
 }
 

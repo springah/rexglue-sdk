@@ -16,6 +16,8 @@
 #include <fstream>
 #include <string>
 
+#include "test_temp_path.h"
+
 namespace fs = std::filesystem;
 
 // ---------------------------------------------------------------------------
@@ -52,7 +54,7 @@ static fs::path WriteIncludeChain(const fs::path& dir, uint32_t length) {
 // ---------------------------------------------------------------------------
 
 TEST_CASE("Config scalar override - last wins", "[codegen][config]") {
-  auto tmp = fs::temp_directory_path() / "rex_cfg_scalar";
+  auto tmp = UniqueTempPath("rex_cfg_scalar");
   fs::remove_all(tmp);
   fs::create_directories(tmp);
 
@@ -86,7 +88,7 @@ TEST_CASE("Config scalar override - last wins", "[codegen][config]") {
 // ---------------------------------------------------------------------------
 
 TEST_CASE("Config collection merge - additive", "[codegen][config]") {
-  auto tmp = fs::temp_directory_path() / "rex_cfg_additive";
+  auto tmp = UniqueTempPath("rex_cfg_additive");
   fs::remove_all(tmp);
   fs::create_directories(tmp);
 
@@ -124,7 +126,7 @@ TEST_CASE("Config collection merge - additive", "[codegen][config]") {
 // ---------------------------------------------------------------------------
 
 TEST_CASE("Config keyed conflict - last wins", "[codegen][config]") {
-  auto tmp = fs::temp_directory_path() / "rex_cfg_conflict";
+  auto tmp = UniqueTempPath("rex_cfg_conflict");
   fs::remove_all(tmp);
   fs::create_directories(tmp);
 
@@ -161,7 +163,7 @@ TEST_CASE("Config keyed conflict - last wins", "[codegen][config]") {
 // ---------------------------------------------------------------------------
 
 TEST_CASE("Config switch_tables dedup - last wins", "[codegen][config]") {
-  auto tmp = fs::temp_directory_path() / "rex_cfg_switchtable";
+  auto tmp = UniqueTempPath("rex_cfg_switchtable");
   fs::remove_all(tmp);
   fs::create_directories(tmp);
 
@@ -202,7 +204,7 @@ TEST_CASE("Config switch_tables dedup - last wins", "[codegen][config]") {
 // ---------------------------------------------------------------------------
 
 TEST_CASE("Config circular include detection", "[codegen][config]") {
-  auto tmp = fs::temp_directory_path() / "rex_cfg_circular";
+  auto tmp = UniqueTempPath("rex_cfg_circular");
   fs::remove_all(tmp);
   fs::create_directories(tmp);
 
@@ -230,7 +232,7 @@ TEST_CASE("Config max include depth enforcement", "[codegen][config]") {
   // kMaxIncludeDepth == 32; a chain of 34 files has depth 33 at the leaf.
   constexpr uint32_t kChainLength = 34;
 
-  auto tmp = fs::temp_directory_path() / "rex_cfg_maxdepth";
+  auto tmp = UniqueTempPath("rex_cfg_maxdepth");
   fs::remove_all(tmp);
   fs::create_directories(tmp);
 
@@ -247,7 +249,7 @@ TEST_CASE("Config max include depth enforcement", "[codegen][config]") {
 // ---------------------------------------------------------------------------
 
 TEST_CASE("Config recursive includes happy path", "[codegen][config]") {
-  auto tmp = fs::temp_directory_path() / "rex_cfg_recursive";
+  auto tmp = UniqueTempPath("rex_cfg_recursive");
   fs::remove_all(tmp);
   fs::create_directories(tmp);
 
@@ -298,7 +300,7 @@ TEST_CASE("Config recursive includes happy path", "[codegen][config]") {
 // ---------------------------------------------------------------------------
 
 TEST_CASE("Config relative path resolution from subdirectory", "[codegen][config]") {
-  auto tmp = fs::temp_directory_path() / "rex_cfg_relpath";
+  auto tmp = UniqueTempPath("rex_cfg_relpath");
   fs::remove_all(tmp);
   fs::create_directories(tmp / "sub");
 
