@@ -35,14 +35,19 @@ enum class SimpleMessageBoxType {
   Error,
 };
 
-// True for a run nobody watches: a box would wait there for ever. That is one with
-// RECOMP_NO_BOXES in the environment, whatever its value, unless that is empty or "0".
+// True for a run nobody watches: a box would wait there for ever. That is, by the ports'
+// own rule, one with either of these in the environment:
+//   RECOMP_NO_BOXES         with any value but "0"
+//   RECOMP_UPDATE_TEST_URL  with any value: a test of a port's updater
+// An empty value counts as not set.
 bool MessageBoxesOff();
-// The same for a given value of that variable; nullopt: it is not set.
-bool MessageBoxesOff(std::optional<std::string_view> value);
+// The same for given values of the two; nullopt: not set.
+bool MessageBoxesOff(std::optional<std::string_view> no_boxes,
+                     std::optional<std::string_view> update_test_url);
 
-// This is expected to block the caller until the message box is closed. With
-// MessageBoxesOff() there is no box: the text goes to the log instead.
+// This is expected to block the caller until the message box is closed. On Windows, with
+// MessageBoxesOff(), there is no box and the text goes to the log. Elsewhere there never
+// is one: the text goes to the error output.
 void ShowSimpleMessageBox(SimpleMessageBoxType type, std::string_view message);
 
 }  // namespace rex

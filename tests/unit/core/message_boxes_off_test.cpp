@@ -13,29 +13,54 @@
 #include <rex/platform/env.h>
 #include <rex/system.h>
 
-TEST_CASE("message boxes: which values of the variable turn them off", "[system][boxes]") {
-  CHECK_FALSE(rex::MessageBoxesOff(std::nullopt));
-  CHECK_FALSE(rex::MessageBoxesOff(""));
-  CHECK_FALSE(rex::MessageBoxesOff("0"));
-  CHECK(rex::MessageBoxesOff("1"));
-  CHECK(rex::MessageBoxesOff("yes"));
-  CHECK(rex::MessageBoxesOff("00"));
+namespace {
+
+// Not set while it lives; then as it was before.
+class ScopedVariable {
+ public:
+  explicit ScopedVariable(const char* name) : name_(name), before_(rex::platform::env::get(name)) {
+    rex::platform::env::unset(name_);
+  }
+  ~ScopedVariable() {
+    if (before_) {
+      set(*before_);
+    } else {
+      rex::platform::env::unset(name_);
+    }
+  }
+  void set(const std::string& value) { rex::platform::env::set(name_, value); }
+
+ private:
+  const char* name_;
+  std::optional<std::string> before_;
+};
+
+}  // namespace
+
+TEST_CASE("message boxes: which values of the variables turn them off", "[system][boxes]") {
+  CHECK_FALSE(rex::MessageBoxesOff(std::nullopt, std::nullopt));
+  CHECK_FALSE(rex::MessageBoxesOff("", std::nullopt));
+  CHECK_FALSE(rex::MessageBoxesOff("0", std::nullopt));
+  CHECK(rex::MessageBoxesOff("1", std::nullopt));
+  CHECK(rex::MessageBoxesOff("yes", std::nullopt));
+  CHECK(rex::MessageBoxesOff("00", std::nullopt));
+
+  CHECK_FALSE(rex::MessageBoxesOff(std::nullopt, ""));
+  CHECK(rex::MessageBoxesOff(std::nullopt, "http://127.0.0.1:8000"));
+  // Rightly spelled or not, and whatever the other one says.
+  CHECK(rex::MessageBoxesOff(std::nullopt, "0"));
+  CHECK(rex::MessageBoxesOff("0", "http://127.0.0.1:8000"));
 }
 
-TEST_CASE("message boxes: the variable is read each time", "[system][boxes]") {
-  namespace env = rex::platform::env;
-  const std::optional<std::string> before = env::get("RECOMP_NO_BOXES");
+TEST_CASE("message boxes: the variables are read each time", "[system][boxes]") {
+  ScopedVariable no_boxes("RECOMP_NO_BOXES");
+  ScopedVariable test_url("RECOMP_UPDATE_TEST_URL");
 
-  env::unset("RECOMP_NO_BOXES");
   CHECK_FALSE(rex::MessageBoxesOff());
-  env::set("RECOMP_NO_BOXES", "1");
+  no_boxes.set("1");
   CHECK(rex::MessageBoxesOff());
-  env::set("RECOMP_NO_BOXES", "0");
+  no_boxes.set("0");
   CHECK_FALSE(rex::MessageBoxesOff());
-
-  if (before) {
-    env::set("RECOMP_NO_BOXES", *before);
-  } else {
-    env::unset("RECOMP_NO_BOXES");
-  }
+  test_url.set("http://127.0.0.1:8000");
+  CHECK(rex::MessageBoxesOff());
 }

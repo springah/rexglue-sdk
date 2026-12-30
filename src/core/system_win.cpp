@@ -19,7 +19,11 @@ namespace rex {
 
 void ShowSimpleMessageBox(SimpleMessageBoxType type, std::string_view message) {
   if (MessageBoxesOff()) {
-    REXLOG_WARN("message box (not shown): {}", message);
+    if (type == SimpleMessageBoxType::Error) {
+      REXLOG_ERROR("message box (not shown): {}", message);
+    } else {
+      REXLOG_WARN("message box (not shown): {}", message);
+    }
     return;
   }
   UINT flags = MB_OK | MB_TOPMOST | MB_SETFOREGROUND;

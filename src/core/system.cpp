@@ -13,13 +13,16 @@
 
 namespace rex {
 
-bool MessageBoxesOff(std::optional<std::string_view> value) {
-  return value && !value->empty() && *value != "0";
+bool MessageBoxesOff(std::optional<std::string_view> no_boxes,
+                     std::optional<std::string_view> update_test_url) {
+  return (no_boxes && !no_boxes->empty() && *no_boxes != "0") ||
+         (update_test_url && !update_test_url->empty());
 }
 
 bool MessageBoxesOff() {
-  const std::optional<std::string> value = rex::platform::env::get("RECOMP_NO_BOXES");
-  return MessageBoxesOff(value ? std::optional<std::string_view>(*value) : std::nullopt);
+  const std::optional<std::string> no_boxes = rex::platform::env::get("RECOMP_NO_BOXES");
+  const std::optional<std::string> test_url = rex::platform::env::get("RECOMP_UPDATE_TEST_URL");
+  return MessageBoxesOff(no_boxes, test_url);
 }
 
 }  // namespace rex
