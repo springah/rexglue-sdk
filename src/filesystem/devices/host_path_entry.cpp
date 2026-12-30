@@ -136,6 +136,7 @@ bool HostPathEntry::Truncate() {
     if (!file_handle->SetLength(0)) {
       return false;
     }
+    file_handle.reset();
   } else {
     auto file = rex::filesystem::OpenFile(host_path_, "wb");
     if (!file) {
@@ -145,6 +146,13 @@ bool HostPathEntry::Truncate() {
   }
   size_ = 0;
   allocation_size_ = 0;
+  // The title sees the dates of the emptied file, as it did when the file was made again.
+  rex::filesystem::FileInfo file_info;
+  if (rex::filesystem::GetInfo(host_path_, &file_info)) {
+    create_timestamp_ = file_info.create_timestamp;
+    access_timestamp_ = file_info.access_timestamp;
+    write_timestamp_ = file_info.write_timestamp;
+  }
   return true;
 }
 

@@ -1,4 +1,5 @@
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -6,6 +7,7 @@
 #include <string>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <rex/filesystem.h>
 #include <rex/filesystem/devices/host_path_device.h>
@@ -39,7 +41,8 @@ constexpr std::string_view kOriginal = "AAAA";
 
 class ScopedStore {
  public:
-  ScopedStore() {
+  explicit ScopedStore(std::chrono::hours age = std::chrono::hours(0),
+                       std::string_view contents = kOriginal) {
     // By the process: ctest may run several of these tests at a time, each in one of its own.
 #if REX_PLATFORM_WIN32
     const auto process = std::to_string(::GetCurrentProcessId());
@@ -54,8 +57,12 @@ class ScopedStore {
 
     FILE* file = rex::filesystem::OpenFile(host_path(), "wb");
     REQUIRE(file != nullptr);
-    fwrite(kOriginal.data(), 1, kOriginal.size(), file);
+    fwrite(contents.data(), 1, contents.size(), file);
     fclose(file);
+    if (age.count()) {
+      std::filesystem::last_write_time(host_path(),
+                                       std::filesystem::file_time_type::clock::now() - age);
+    }
 
     auto device = std::make_unique<HostPathDevice>(kMountPath, root_, false, true);
     REQUIRE(device->Initialize());
@@ -138,6 +145,28 @@ TEST_CASE("VFS overwrite of a file held open by a reader keeps the file", "[file
   reader->Destroy();
 
   CHECK(std::filesystem::exists(store.host_path()));
+}
+
+TEST_CASE("VFS overwrite gives the file fresh dates", "[filesystem][vfs]") {
+  // Written to long ago; one that was empty already gets them too.
+  const std::string_view contents = GENERATE(kOriginal, std::string_view());
+  ScopedStore store(std::chrono::hours(24 * 365), contents);
+  auto* entry = store.vfs().ResolvePath(kGuestPath);
+  REQUIRE(entry != nullptr);
+  const uint64_t before = entry->write_timestamp();
+
+  rex::filesystem::File* writer = nullptr;
+  FileAction action = FileAction::kDoesNotExist;
+  REQUIRE(store.vfs().OpenFile(nullptr, kGuestPath, FileDisposition::kOverwriteIf,
+                               FileAccess::kGenericWrite, false, true, &writer,
+                               &action) == X_STATUS_SUCCESS);
+  writer->Destroy();
+
+  entry = store.vfs().ResolvePath(kGuestPath);
+  REQUIRE(entry != nullptr);
+  CHECK(entry->size() == 0);
+  // 100 ns units; more than 300 days.
+  CHECK(entry->write_timestamp() > before + 300ull * 24 * 3600 * 10'000'000);
 }
 
 TEST_CASE("VFS overwrite does not empty a file put in place of the title's", "[filesystem][vfs]") {
