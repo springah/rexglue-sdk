@@ -26,14 +26,15 @@ namespace rex::input::sdl {
 //  - A Switch pad gets a packet every 30 ms at most, and a strength that was kept back
 //    goes out before the stop: 30 + 6 + 30 + 6 = 72 ms, then the write.
 //  - A pair of Joy-Cons is two such pads: 72 ms, a write, the pause of 10 ms and the
-//    second write: 82 ms and two writes.
+//    second write: 82 ms and two writes. If a write takes more than 8 ms, the stops
+//    wait for the two packets before them: 66 ms and four writes, so there is room for
+//    writes of about 13 ms each.
 //  - An Xbox One pad over Bluetooth, if SDL drives it, gets nothing for 50 ms after the
 //    last write: that write, 50 + 6 = 56 ms, then the stop's.
 // Other drivers keep a value back for less (Xbox One pads on a cable 10 ms, Switch 2
 // pads 12 or 24 ms) or not at all (PlayStation pads: the pause only). What is left is
 // for the writes. It does not cover everything: three or four Switch pads that all
-// rumble at the exit need 10 ms and a write more for each packet, and an NVIDIA Shield
-// pad gets its stop only when it has answered the packet before.
+// rumble at the exit need 10 ms and a write more for each packet.
 inline constexpr std::chrono::milliseconds kRumbleStopTime{120};
 
 // A stop that is not older than this may still be kept back: only an update of the pads
@@ -69,10 +70,15 @@ class PadRumble {
 // stop that was kept back. Without anything to wait for it does neither.
 template <typename Update>
 void WaitForRumbleStop(PadRumble::Clock::duration time, Update&& update) {
+  if (time <= PadRumble::Clock::duration::zero()) {
+    return;
+  }
   const auto until = PadRumble::Clock::now() + time;
+  update();
   while (PadRumble::Clock::now() < until) {
-    update();
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    // Also after the last sleep: on a busy machine that one may have been a long one.
+    update();
   }
 }
 

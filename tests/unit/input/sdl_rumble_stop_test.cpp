@@ -65,11 +65,14 @@ TEST_CASE("rumble stop: the wait updates the pads, and is none when there is not
   WaitForRumbleStop(kNone, [&] { ++updates; });
   CHECK(updates == 0);
 
-  // Longer than the real one, for a busy machine where a sleep of 5 ms may take long.
   const auto start = PadRumble::Clock::now();
-  WaitForRumbleStop(500ms, [&] { ++updates; });
-  const auto took = PadRumble::Clock::now() - start;
-  // More than one: the first may still be too early for the pad's driver.
+  auto last = start;
+  WaitForRumbleStop(kRumbleStopTime, [&] {
+    ++updates;
+    last = PadRumble::Clock::now();
+  });
+  // More than one: the first may still be too early for the pad's driver. The last one
+  // comes when the time is over, however long the sleeps between them took.
   CHECK(updates > 1);
-  CHECK(took >= 500ms);
+  CHECK(last - start >= kRumbleStopTime);
 }
