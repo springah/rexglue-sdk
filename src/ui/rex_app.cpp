@@ -47,6 +47,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <string_view>
+#include <type_traits>
 
 REXCVAR_DEFINE_STRING(gpu_plugin, "", "GPU",
                       "GPU emulation plugin to load at startup (e.g. 'xenos'); empty disables "
@@ -64,7 +65,12 @@ ReXApp::~ReXApp() = default;
 
 ReXApp::ReXApp(ui::WindowedAppContext& ctx, std::string_view name, PPCImageInfo ppc_info,
                std::string_view usage)
-    : WindowedApp(ctx, name, usage), ppc_info_(ppc_info) {}
+    : WindowedApp(ctx, name, usage), ppc_info_(ppc_info) {
+  // Without an answer of its own a ReXApp would lose the exit watch and the hard end in
+  // the entry point, and nothing else would tell. (Here, as the method is private.)
+  static_assert(std::is_same_v<decltype(&ReXApp::EndsProcessItself), bool (ReXApp::*)() const>,
+                "ReXApp must override EndsProcessItself");
+}
 
 std::unique_ptr<ui::ImGuiDialog> ReXApp::CreateAchievementsOverlay() {
   if (!runtime_ || !runtime_->kernel_state() || !imgui_drawer_ || !immediate_drawer_) {

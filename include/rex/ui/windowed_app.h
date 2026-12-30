@@ -86,9 +86,11 @@ class WindowedApp {
   }
 
   // For an app that ends the process itself when its window closes, as ReXApp does. If
-  // its message loop returns all the same, the entry point takes it down with a time
-  // limit and ends the process without static destructors and atexit code. Any other app
-  // gets the time it needs then, and main returns.
+  // its message loop returns all the same, the SDL3 entry point (Windows, Linux) takes it
+  // down with a time limit and ends the process without static destructors and atexit
+  // code. Any other app gets the time it needs there, and main returns. The macOS entry
+  // point does not ask: after the loop it ends the process at once, without OnDestroy,
+  // whatever the app is.
   virtual bool EndsProcessItself() const { return false; }
 
  protected:
