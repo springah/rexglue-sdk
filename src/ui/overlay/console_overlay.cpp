@@ -14,6 +14,9 @@
 #include <imgui.h>
 #include <algorithm>
 #include <string>
+#include <utility>
+
+#include "console_set.h"
 
 namespace rex::ui {
 
@@ -167,6 +170,19 @@ void ConsoleDialog::AddLocal(spdlog::level::level_enum level, std::string text) 
   local_entries_.push_back({rex::LogEntry{level, "console", std::move(text)}, seq});
 }
 
+ConsoleReply SetFromConsole(const std::string& name, const std::string& value) {
+  const bool known = rex::cvar::GetFlagInfo(name) != nullptr;
+  // SetFlagByName keeps the value of a name nobody has registered yet and says true.
+  if (!rex::cvar::SetFlagByName(name, value)) {
+    return {spdlog::level::warn, "[console] value not accepted: " + name + " = " + value};
+  }
+  if (!known) {
+    return {spdlog::level::warn,
+            "[console] unknown cvar: " + name + " (kept in case a module registers it)"};
+  }
+  return {spdlog::level::info, "[console] " + name + " = " + value};
+}
+
 void ConsoleDialog::ExecuteCommand(std::string_view cmd) {
   // Trim whitespace.
   while (!cmd.empty() && cmd.front() == ' ')
@@ -232,15 +248,8 @@ void ConsoleDialog::ExecuteCommand(std::string_view cmd) {
   }
 
   // Has args, non-command: set.
-  // SetFlagByName keeps the value of a name nobody has registered yet and says true.
-  if (!rex::cvar::SetFlagByName(name, args)) {
-    AddLocal(spdlog::level::warn, "[console] value not accepted: " + name + " = " + args);
-  } else if (!info) {
-    AddLocal(spdlog::level::warn,
-             "[console] unknown cvar: " + name + " (kept in case a module registers it)");
-  } else {
-    AddLocal(spdlog::level::info, "[console] " + name + " = " + args);
-  }
+  ConsoleReply reply = SetFromConsole(name, args);
+  AddLocal(reply.level, std::move(reply.text));
   scroll_to_bottom_ = true;
 }
 
