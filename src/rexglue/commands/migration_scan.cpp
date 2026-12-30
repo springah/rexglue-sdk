@@ -94,7 +94,10 @@ bool ReplaceAllPathTokens(std::string& haystack, std::string_view needle,
   bool replaced = false;
   std::string::size_type pos = 0;
   while ((pos = haystack.find(needle, pos)) != std::string::npos) {
-    bool boundary_before = pos == 0 || !IsPathTokenChar(haystack[pos - 1]);
+    // A directory in front is fine: "${CMAKE_CURRENT_SOURCE_DIR}/<needle>" is how
+    // generated projects name the file.
+    bool boundary_before = pos == 0 || !IsPathTokenChar(haystack[pos - 1]) ||
+                           haystack[pos - 1] == '/' || haystack[pos - 1] == '\\';
     bool boundary_after =
         pos + needle.size() >= haystack.size() || !IsPathTokenChar(haystack[pos + needle.size()]);
     if (!boundary_before || !boundary_after) {

@@ -121,6 +121,18 @@ TEST_CASE("MigrationScan: ScanCmakeReferences leaves embedded substrings alone",
         std::string::npos);
 }
 
+TEST_CASE("MigrationScan: ScanCmakeReferences wants the whole file name after a directory",
+          "[rexglue][migration_scan]") {
+  TempProject tp;
+  tp.writeFile("CMakeLists.txt",
+               "set(OTHER ${CMAKE_CURRENT_SOURCE_DIR}/old_mygame_config.toml)\n"
+               "set(BACKUP ${CMAKE_CURRENT_SOURCE_DIR}/mygame_config.toml.bak)\n");
+
+  auto entries =
+      rexglue::cli::ScanCmakeReferences(tp.root, "mygame_config.toml", "mygame_manifest.toml");
+  CHECK(entries.empty());
+}
+
 TEST_CASE("MigrationScan: ScanCmakeReferences skips files inside generated/",
           "[rexglue][migration_scan]") {
   TempProject tp;
