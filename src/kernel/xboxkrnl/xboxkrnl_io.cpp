@@ -171,9 +171,9 @@ u32 NtCreateFile_entry(mapped_u32 handle_out, u32 desired_access,
   *handle_out = handle;
   if (XFAILED(result)) {
     REXKRNL_IMPORT_FAIL("NtCreateFile", "path='{}' -> {:#x}", target_path, result);
-    NoteGameFileFailure(GameFileFailure::Kind::kOpen,
-                        root_entry ? root_entry->absolute_path() + "\\" + target_path : target_path,
-                        result);
+    NoteFailedOpen(*REX_KERNEL_FS(),
+                   root_entry ? root_entry->absolute_path() + "\\" + target_path : target_path,
+                   result);
   } else {
     REXKRNL_IMPORT_RESULT("NtCreateFile", "{:#x} handle={:#x}", result, handle);
   }

@@ -181,8 +181,9 @@ X_STATUS XFile::ReadInternal(uint32_t buffer_guest_address, uint32_t buffer_leng
     }
   }
 
-  if (XFAILED(result)) {
-    NoteGameFileFailure(GameFileFailure::Kind::kRead, file_->entry()->absolute_path(), result);
+  if (const auto kind =
+          JudgeRead(result, file_->entry()->size(), byte_offset, buffer_length, bytes_read)) {
+    NoteFile(*kind, file_->entry()->absolute_path(), result);
   }
 
   if (out_bytes_read) {
@@ -273,6 +274,9 @@ X_STATUS XFile::Write(uint32_t buffer_guest_address, uint32_t buffer_length, uin
       size_t(byte_offset), &bytes_written);
   if (XSUCCEEDED(result)) {
     position_ += bytes_written;
+  }
+  if (const auto kind = JudgeWrite(result)) {
+    NoteFile(*kind, file_->entry()->absolute_path(), result);
   }
 
   XIOCompletion::IONotification notify;

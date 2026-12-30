@@ -102,7 +102,7 @@ u32 CreateFileA_entry(mapped_string lpFileName, u32 dwDesiredAccess, u32 dwShare
 
   if (XFAILED(status) || !vfs_file) {
     REXKRNL_NOISY_DEBUG("rexcrt_CreateFileA: FAILED path='{}' status={:#x}", path, status);
-    rex::system::NoteGameFileFailure(rex::system::GameFileFailure::Kind::kOpen, path, status);
+    rex::system::NoteFailedOpen(*ks->file_system(), path, status);
     return kInvalidHandleValue;
   }
 

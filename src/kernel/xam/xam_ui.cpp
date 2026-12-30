@@ -666,27 +666,27 @@ void XamShowDirtyDiscErrorUI_entry(u32 user_index) {
       input->StopForcesForExit();
     }
   };
-  const DiscErrorText text =
-      DescribeDiscError(LastGameFileFailure(), std::chrono::steady_clock::now());
+  const DiscErrorText text = DescribeDiscError(LastFileNotes(), std::chrono::steady_clock::now());
   REXKRNL_ERROR(
       "disc error: the title says that it cannot read its disc (XamShowDirtyDiscErrorUI, user {}). "
       "{}",
       uint32_t(user_index), text.log);
 
-  // A port with a renderer of its own gives the runtime no drawer, and its picture stands
-  // still while this call holds the title up: there the box is the system's.
+  // A port with a renderer of its own gives the runtime no drawer: there the box is the
+  // system's. A drawer would not help: if this thread draws the title's picture, nothing
+  // is drawn while the call lasts. The title's other threads run on behind either box.
   ui::ImGuiDrawer* imgui_drawer = emulator->imgui_drawer();
   const DiscErrorNotice notice = ChooseDiscErrorNotice(
       rex::MessageBoxesOff() || REXCVAR_GET(headless), imgui_drawer != nullptr);
   if (notice == DiscErrorNotice::kLogOnly) {
-    REXKRNL_WARN("message box (not shown): {}", text.box);
+    REXKRNL_ERROR("message box (not shown): {}", text.box);
   } else {
     // The box may stay for minutes: no wheel pushes that long, and the log is on the disk.
     stop_forces();
     rex::FlushLogging();
     if (notice == DiscErrorNotice::kDrawn) {
       xeXamDispatchDialog<MessageBoxDialog>(
-          new MessageBoxDialog(imgui_drawer, "Disc Read Error", text.box, {"OK"}, 0),
+          new MessageBoxDialog(imgui_drawer, "File Error", text.box, {"OK"}, 0),
           [](MessageBoxDialog*) -> X_RESULT { return X_ERROR_SUCCESS; }, 0);
     } else {
       rex::ShowSimpleMessageBox(rex::SimpleMessageBoxType::Error, text.box);
