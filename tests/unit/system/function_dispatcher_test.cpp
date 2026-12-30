@@ -17,18 +17,11 @@
 #include <rex/system/function_dispatcher.h>
 #include <rex/system/xmemory.h>
 
+#include "test_memory.h"
+
 namespace {
 
-rex::memory::Memory& GetTestMemory() {
-  static rex::memory::Memory memory;
-  static bool initialized = false;
-  if (!initialized) {
-    rex::InitLogging();
-    REQUIRE(memory.Initialize());
-    initialized = true;
-  }
-  return memory;
-}
+using rex::testing::GetTestMemory;
 
 void DummyFn(PPCContext&, uint8_t*) {}
 
