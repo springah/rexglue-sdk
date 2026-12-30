@@ -10,12 +10,15 @@
  */
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 
 #include <rex/logging.h>
 #include <rex/process_exit.h>
 #include <rex/runtime.h>
 #include <rex/string.h>
 #include <rex/system.h>
+#include <rex/system/disc_error.h>
 #include <rex/system/flags.h>
 #include <rex/system/kernel_state.h>
 
@@ -650,33 +653,51 @@ u32 XamShowDeviceSelectorUI_entry(u32 user_index, u32 content_type, u32 content_
 }
 
 void XamShowDirtyDiscErrorUI_entry(u32 user_index) {
-  REXKRNL_ERROR("XamShowDirtyDiscErrorUI called! user_index={}", uint32_t(user_index));
-  REXKRNL_ERROR("This indicates a disc/file read error - check that all game files exist");
+  // This is death, and should never return: not for a second thread either, while the
+  // first one still waits for its box to be closed.
+  static std::atomic<bool> dying{false};
+  while (dying.exchange(true)) {
+    rex::thread::Sleep(std::chrono::seconds(1));
+  }
 
   const Runtime* emulator = REX_KERNEL_STATE()->emulator();
+  const auto stop_forces = [emulator] {
+    if (auto* input = static_cast<rex::input::InputSystem*>(emulator->input_system())) {
+      input->StopForcesForExit();
+    }
+  };
+  const DiscErrorText text =
+      DescribeDiscError(LastGameFileFailure(), std::chrono::steady_clock::now());
+  REXKRNL_ERROR(
+      "disc error: the title says that it cannot read its disc (XamShowDirtyDiscErrorUI, user {}). "
+      "{}",
+      uint32_t(user_index), text.log);
+
+  // A port with a renderer of its own gives the runtime no drawer, and its picture stands
+  // still while this call holds the title up: there the box is the system's.
   ui::ImGuiDrawer* imgui_drawer = emulator->imgui_drawer();
-  if (imgui_drawer && !rex::MessageBoxesOff()) {
-    xeXamDispatchDialog<MessageBoxDialog>(
-        new MessageBoxDialog(imgui_drawer, "Disc Read Error",
-                             "There's been an issue reading content from the game disc.\nThis is "
-                             "likely caused by bad or unimplemented file IO calls.",
-                             {"OK"}, 0),
-        [](MessageBoxDialog*) -> X_RESULT { return X_ERROR_SUCCESS; }, 0);
+  const DiscErrorNotice notice = ChooseDiscErrorNotice(
+      rex::MessageBoxesOff() || REXCVAR_GET(headless), imgui_drawer != nullptr);
+  if (notice == DiscErrorNotice::kLogOnly) {
+    REXKRNL_WARN("message box (not shown): {}", text.box);
   } else {
-    // No UI available, or none wanted (MessageBoxesOff): the log alone says it.
-    REXKRNL_ERROR("===========================================");
-    REXKRNL_ERROR("FATAL: Disc Read Error (no UI to display)");
-    REXKRNL_ERROR("Check that all game content files are present");
-    REXKRNL_ERROR("Missing files or bad mounts cause this error");
-    REXKRNL_ERROR("===========================================");
+    // The box may stay for minutes: no wheel pushes that long, and the log is on the disk.
+    stop_forces();
+    rex::FlushLogging();
+    if (notice == DiscErrorNotice::kDrawn) {
+      xeXamDispatchDialog<MessageBoxDialog>(
+          new MessageBoxDialog(imgui_drawer, "Disc Read Error", text.box, {"OK"}, 0),
+          [](MessageBoxDialog*) -> X_RESULT { return X_ERROR_SUCCESS; }, 0);
+    } else {
+      rex::ShowSimpleMessageBox(rex::SimpleMessageBoxType::Error, text.box);
+    }
   }
-  // This is death, and should never return.
-  rex::BeginExitWatch(1);
+
+  rex::BeginExitWatch(kDiscErrorExitCode);
+  REXKRNL_ERROR("disc error: the program ends with code {}. {}", kDiscErrorExitCode, text.log);
   rex::SetExitStep("the wheel's forces");
-  if (auto* input = static_cast<rex::input::InputSystem*>(emulator->input_system())) {
-    input->StopForcesForExit();
-  }
-  rex::FlushAndEndProcess(1);
+  stop_forces();
+  rex::FlushAndEndProcess(kDiscErrorExitCode);
 }
 
 u32 XamShowPartyUI_entry(u32 r3, u32 r4) {

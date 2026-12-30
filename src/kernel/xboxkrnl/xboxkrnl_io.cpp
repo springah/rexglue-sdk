@@ -18,6 +18,7 @@
 #include <rex/memory.h>
 #include <rex/hook.h>
 #include <rex/types.h>
+#include <rex/system/disc_error.h>
 #include <rex/system/info/file.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/util/string_utils.h>
@@ -170,6 +171,9 @@ u32 NtCreateFile_entry(mapped_u32 handle_out, u32 desired_access,
   *handle_out = handle;
   if (XFAILED(result)) {
     REXKRNL_IMPORT_FAIL("NtCreateFile", "path='{}' -> {:#x}", target_path, result);
+    NoteGameFileFailure(GameFileFailure::Kind::kOpen,
+                        root_entry ? root_entry->absolute_path() + "\\" + target_path : target_path,
+                        result);
   } else {
     REXKRNL_IMPORT_RESULT("NtCreateFile", "{:#x} handle={:#x}", result, handle);
   }

@@ -22,6 +22,7 @@ set(REXSYSTEM_SOURCES
     xobject.cpp
     xmodule.cpp
     guest_path.cpp
+    disc_error.cpp
 
     # Utilities
     util/object_table.cpp

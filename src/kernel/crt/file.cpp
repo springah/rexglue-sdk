@@ -21,6 +21,7 @@
 #include <rex/hook.h>
 #include <rex/types.h>
 #include <rex/string.h>
+#include <rex/system/disc_error.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/thread_state.h>
 #include <rex/system/xfile.h>
@@ -101,6 +102,7 @@ u32 CreateFileA_entry(mapped_string lpFileName, u32 dwDesiredAccess, u32 dwShare
 
   if (XFAILED(status) || !vfs_file) {
     REXKRNL_NOISY_DEBUG("rexcrt_CreateFileA: FAILED path='{}' status={:#x}", path, status);
+    rex::system::NoteGameFileFailure(rex::system::GameFileFailure::Kind::kOpen, path, status);
     return kInvalidHandleValue;
   }
 

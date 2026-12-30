@@ -14,6 +14,7 @@
 #include <rex/math.h>
 #include <rex/memory.h>
 #include <rex/stream.h>
+#include <rex/system/disc_error.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/xevent.h>
 #include <rex/system/xfile.h>
@@ -178,6 +179,10 @@ X_STATUS XFile::ReadInternal(uint32_t buffer_guest_address, uint32_t buffer_leng
         }
       }
     }
+  }
+
+  if (XFAILED(result)) {
+    NoteGameFileFailure(GameFileFailure::Kind::kRead, file_->entry()->absolute_path(), result);
   }
 
   if (out_bytes_read) {
