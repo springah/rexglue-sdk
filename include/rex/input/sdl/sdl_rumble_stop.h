@@ -15,13 +15,30 @@
 #pragma once
 
 #include <chrono>
+#include <optional>
 #include <thread>
 
 namespace rex::input::sdl {
 
-// The longest known way of a stop: SDL's Switch driver writes at most every 30 ms, and
-// sends a strength it had kept back before the stop. That makes 60 ms, and the write.
-inline constexpr std::chrono::milliseconds kRumbleStopTime{80};
+// The longest ways of a stop, by SDL's drivers. WaitForRumbleStop updates the pads about
+// every 5 ms, so up to 6 ms are lost each time that a driver keeps a value back. All
+// pads share one writing thread, which pauses 10 ms after each packet.
+//  - A Switch pad gets a packet every 30 ms at most, and a strength that was kept back
+//    goes out before the stop: 30 + 6 + 30 + 6 = 72 ms, then the write.
+//  - A pair of Joy-Cons is two such pads: 72 ms, a write, the pause of 10 ms and the
+//    second write: 82 ms and two writes.
+//  - An Xbox One pad over Bluetooth, if SDL drives it, gets nothing for 50 ms after the
+//    last write: that write, 50 + 6 = 56 ms, then the stop's.
+// Other drivers keep a value back for less (Xbox One pads on a cable 10 ms, Switch 2
+// pads 12 or 24 ms) or not at all (PlayStation pads: the pause only). What is left is
+// for the writes. It does not cover everything: three or four Switch pads that all
+// rumble at the exit need 10 ms and a write more for each packet, and an NVIDIA Shield
+// pad gets its stop only when it has answered the packet before.
+inline constexpr std::chrono::milliseconds kRumbleStopTime{120};
+
+// A stop that is not older than this may still be kept back: only an update of the pads
+// sends it, and the thread that makes them may have been blocked since.
+inline constexpr std::chrono::milliseconds kRumbleStopRecent{1000};
 
 // What SDL was last told about one pad.
 class PadRumble {
@@ -31,20 +48,21 @@ class PadRumble {
   // SDL took this strength: `on` when it is not zero.
   void Sent(bool on, Clock::time_point now) {
     if (on_ && !on) {
-      stop_sent_until_ = now + kRumbleStopTime;
+      stopped_ = now;
     }
     on_ = on;
   }
 
-  // How long a stop that SDL was given may still be on its way. Nothing for a pad that
-  // was still all along, or while it rumbles (no stop was given).
-  Clock::duration StopLeft(Clock::time_point now) const {
-    return on_ || now >= stop_sent_until_ ? Clock::duration::zero() : stop_sent_until_ - now;
+  // How long to wait for the stop that SDL was given. Nothing for a pad that has been
+  // still for a while, or while it rumbles (no stop was given).
+  Clock::duration StopTime(Clock::time_point now) const {
+    const bool recent = !on_ && stopped_ && now - *stopped_ < kRumbleStopRecent;
+    return recent ? Clock::duration(kRumbleStopTime) : Clock::duration::zero();
   }
 
  private:
   bool on_ = false;
-  Clock::time_point stop_sent_until_{};
+  std::optional<Clock::time_point> stopped_;
 };
 
 // Waits that long and calls `update` (SDL_UpdateGamepads) meanwhile: it is what sends a

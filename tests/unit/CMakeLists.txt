@@ -129,6 +129,23 @@ catch_discover_tests(windowed_app_end_tests
         TIMEOUT 60
 )
 
+# The input driver's stop of a pad's rumble at the exit, on a virtual pad. A program of
+# its own: it needs the driver and SDL in one place, and a window that is none.
+add_executable(sdl_driver_rumble_stop_tests input/sdl_driver_rumble_stop_test.cpp
+    ${PROJECT_SOURCE_DIR}/src/input/sdl/sdl_input_driver.cpp
+    ${PROJECT_SOURCE_DIR}/src/input/sdl/sdl_wheel.cpp
+    ${PROJECT_SOURCE_DIR}/src/input/sdl/sdl_fake_joysticks.cpp
+    ${PROJECT_SOURCE_DIR}/src/ui/windowed_app_context.cpp)
+target_include_directories(sdl_driver_rumble_stop_tests PRIVATE ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(sdl_driver_rumble_stop_tests PRIVATE rexcore SDL3::SDL3
+    Catch2::Catch2WithMain $<$<BOOL:${WIN32}>:ws2_32>)
+catch_discover_tests(sdl_driver_rumble_stop_tests
+    TEST_PREFIX "unit."
+    PROPERTIES
+        LABELS "unit"
+        TIMEOUT 60
+)
+
 # The wheel's forces, on a made-up device. A program of its own: the test takes
 # in sdl_wheel.cpp whole, with SDL's haptic calls and clock replaced, and so
 # links rexcore itself and no runtime that has a second copy of both.

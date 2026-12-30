@@ -352,7 +352,7 @@ void SDLInputDriver::StopForcesForExit() {
   };
   const auto done = std::make_shared<Done>();
   std::thread([this, done]() {
-    PadRumble::Clock::duration stop_left{};
+    PadRumble::Clock::duration stop_time{};
     for (int i = 0; i < 40; ++i) {
       if (std::unique_lock<std::mutex> guard(controllers_mutex_, std::try_to_lock);
           guard.owns_lock()) {
@@ -366,7 +366,7 @@ void SDLInputDriver::StopForcesForExit() {
             if (taken) {
               controller.rumble.Sent(false, now);
             }
-            stop_left = std::max(stop_left, controller.rumble.StopLeft(now));
+            stop_time = std::max(stop_time, controller.rumble.StopTime(now));
           }
         }
         break;
@@ -374,7 +374,7 @@ void SDLInputDriver::StopForcesForExit() {
       std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     // Without the lock, and within the half second below like all of this.
-    WaitForRumbleStop(stop_left, SDL_UpdateGamepads);
+    WaitForRumbleStop(stop_time, SDL_UpdateGamepads);
     std::lock_guard<std::mutex> lock(done->mutex);
     done->done = true;
     done->wake.notify_all();
