@@ -68,7 +68,6 @@ uint64_t BitStream::Read(size_t num_bits) {
   return val;
 }
 
-// TODO: This is totally not tested!
 bool BitStream::Write(uint64_t val, size_t num_bits) {
   assert_false(num_bits > 57);
   assert_false(offset_bits_ + num_bits >= size_bits_);
@@ -86,7 +85,8 @@ bool BitStream::Write(uint64_t val, size_t num_bits) {
 
   // offset ----->
   // ....[junk]...| target bits w/ junk |....[junk]......
-  uint64_t bits = *(uint64_t*)(buffer_ + offset_bytes);
+  // The data is big endian, as in Peek.
+  uint64_t bits = rex::byte_swap(*(uint64_t*)(buffer_ + offset_bytes));
 
   // AND with mask
   // ....[junk]...| target bits (0) |........[junk]......
@@ -97,7 +97,7 @@ bool BitStream::Write(uint64_t val, size_t num_bits) {
   bits |= val;
 
   // Store into the bitstream.
-  *(uint64_t*)(buffer_ + offset_bytes) = bits;
+  *(uint64_t*)(buffer_ + offset_bytes) = rex::byte_swap(bits);
 
   // Advance the bitstream forward.
   Advance(num_bits);
