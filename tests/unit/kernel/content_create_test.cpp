@@ -1,0 +1,303 @@
+/**
+ * A title creates a save where there is one already (XamContentCreateEx, called the way
+ * recompiled code calls it), with the old one in use by another program or not.
+ */
+
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <memory>
+#include <string>
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <rex/filesystem/vfs.h>
+#include <rex/logging.h>
+#include <rex/platform.h>
+#include <rex/ppc/context.h>
+#include <rex/runtime.h>
+#include <rex/system/kernel_state.h>
+#include <rex/system/thread_state.h>
+#include <rex/system/user_module.h>
+#include <rex/system/xam/content_manager.h>
+#include <rex/system/xam/user_profile.h>
+#include <rex/system/xfile.h>
+#include <rex/system/xmemory.h>
+#include <rex/system/xthread.h>
+
+#if REX_PLATFORM_WIN32
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
+
+extern "C" {
+REX_FUNC(__imp__XamContentCreateEx);
+REX_FUNC(__imp__XamContentClose);
+}
+
+namespace fs = std::filesystem;
+using rex::X_RESULT;
+using rex::system::kernel_state;
+using rex::system::xam::XCONTENT_AGGREGATE_DATA;
+using rex::system::xam::XCONTENT_DATA;
+
+namespace {
+
+constexpr uint32_t kCreateNew = 1;
+constexpr uint32_t kCreateAlways = 2;
+constexpr uint32_t kTruncateExisting = 5;
+constexpr uint32_t kCreated = 1;
+constexpr uint32_t kOpened = 2;
+
+// The smallest program the kernel takes for a title: an ELF header with an entry point and
+// nothing to load. Its title id is 0.
+std::array<uint8_t, 84> TinyTitle() {
+  std::array<uint8_t, 84> elf{0x7F, 'E', 'L', 'F', 1, 2, 1};
+  elf[17] = 2;     // executable
+  elf[19] = 20;    // PowerPC
+  elf[24] = 0x82;  // entry point
+  elf[31] = 52;    // program headers, of which there are none
+  elf[41] = 52;    // size of this header
+  elf[43] = 32;    // size of a program header
+  return elf;
+}
+
+class Title {
+ public:
+  explicit Title(fs::path root) : root_(std::move(root)) {
+    base_ = kernel_state()->memory()->virtual_membase();
+    page_ = kernel_state()->memory()->SystemHeapAlloc(0x1000);
+    std::memset(base_ + page_, 0, 0x1000);
+    auto* content = new (base_ + page_) XCONTENT_DATA();
+    content->device_id = 1;
+    content->content_type = rex::system::XContentType::kSavedGame;
+    content->set_display_name(u"Save");
+    content->set_file_name("save");
+  }
+
+  // Returns the result; `disposition` is what the title is told was done.
+  uint32_t Create(const char* root_name, uint32_t flags) {
+    PutName(root_name);
+    std::memset(base_ + page_ + kDisposition, 0, 4);
+    const uint32_t result =
+        Call(__imp__XamContentCreateEx,
+             {0, page_ + kName, page_, flags, page_ + kDisposition, 0, 0, 0}, 0);
+    disposition = base_[page_ + kDisposition + 3];
+    return result;
+  }
+
+  uint32_t Close(const char* root_name) {
+    PutName(root_name);
+    return Call(__imp__XamContentClose, {page_ + kName, 0, 0, 0, 0, 0, 0, 0}, 0);
+  }
+
+  fs::path parent() const {
+    char xuid[17];
+    std::snprintf(xuid, sizeof(xuid), "%016llX",
+                  static_cast<unsigned long long>(kernel_state()->user_profile()->xuid()));
+    return root_ / xuid / "00000000";
+  }
+  fs::path save() const { return parent() / "00000001" / "save"; }
+
+  size_t listed() const {
+    return kernel_state()
+        ->content_manager()
+        ->ListContent(1, kernel_state()->user_profile()->xuid(),
+                      rex::system::XContentType::kSavedGame)
+        .size();
+  }
+
+  uint32_t disposition = 0;
+
+ private:
+  static constexpr uint32_t kName = 0x400;
+  static constexpr uint32_t kDisposition = 0x500;
+
+  void PutName(const char* name) {
+    std::memcpy(base_ + page_ + kName, name, std::strlen(name) + 1);
+  }
+
+  uint32_t Call(PPCFunc* function, const std::array<uint32_t, 8>& args, uint32_t overlapped) {
+    PPCContext ctx = *rex::runtime::ThreadState::Get()->context();
+    ctx.r1.u32 -= 0x100;
+    PPCRegister* const registers[8] = {&ctx.r3, &ctx.r4, &ctx.r5, &ctx.r6,
+                                       &ctx.r7, &ctx.r8, &ctx.r9, &ctx.r10};
+    for (size_t i = 0; i < args.size(); ++i) {
+      registers[i]->u64 = args[i];
+    }
+    std::memcpy(base_ + ctx.r1.u32 + 84, &overlapped, 4);
+    function(ctx, base_);
+    return ctx.r3.u32;
+  }
+
+  fs::path root_;
+  uint8_t* base_ = nullptr;
+  uint32_t page_ = 0;
+};
+
+void Put(const fs::path& file, const std::string& text) {
+  std::ofstream(file, std::ios::binary) << text;
+}
+
+std::string Get(const fs::path& file) {
+  std::ifstream in(file, std::ios::binary);
+  return {std::istreambuf_iterator<char>(in), {}};
+}
+
+// A title with a save of three files, "one", "two" and "three", not mounted.
+void WithOldSave(const std::function<void(Title&)>& body) {
+  static bool logging = (rex::InitLogging(), true);
+  (void)logging;
+#if REX_PLATFORM_WIN32
+  const auto process = std::to_string(::GetCurrentProcessId());
+#else
+  const auto process = std::to_string(::getpid());
+#endif
+  static int counter = 0;
+  const fs::path root = fs::temp_directory_path() /
+                        ("rexglue_content_create_" + process + "_" + std::to_string(counter++));
+  fs::create_directories(root);
+  {
+    rex::Runtime runtime{fs::path{}, root};
+    rex::RuntimeConfig config;
+    config.tool_mode = true;
+    REQUIRE(runtime.Setup(std::move(config)) == 0);
+    auto module = rex::system::object_ref<rex::system::UserModule>(
+        new rex::system::UserModule(kernel_state()));
+    const auto elf = TinyTitle();
+    REQUIRE(module->LoadFromMemory(elf.data(), elf.size()) == 0);
+    kernel_state()->SetExecutableModule(module);
+
+    auto thread = rex::system::object_ref<rex::system::XHostThread>(
+        new rex::system::XHostThread(kernel_state(), 128 * 1024, 0, [&]() {
+          Title title(root);
+          CHECK(title.Create("save", kCreateNew) == X_ERROR_SUCCESS);
+          CHECK(title.disposition == kCreated);
+          for (const char* name : {"one", "two", "three"}) {
+            Put(title.save() / name, std::string("old ") + name);
+          }
+          CHECK(title.Close("save") == X_ERROR_SUCCESS);
+          body(title);
+          return 0;
+        }));
+    REQUIRE(thread->Create() == 0);
+    REQUIRE(thread->Wait(0, 0, 0, nullptr) == 0);
+  }
+  std::error_code ec;
+  fs::remove_all(root, ec);
+}
+
+void CheckOldSaveIsWhole(const Title& title) {
+  for (const char* name : {"one", "two", "three"}) {
+    CHECK(Get(title.save() / name) == std::string("old ") + name);
+  }
+}
+
+}  // namespace
+
+TEST_CASE("xam content: creating over a save replaces it", "[xam][content]") {
+  for (const uint32_t flags : {kCreateAlways, kTruncateExisting}) {
+    WithOldSave([flags](Title& title) {
+      CHECK(title.Create("save", flags) == X_ERROR_SUCCESS);
+      CHECK(title.disposition == kCreated);
+      CHECK(fs::is_directory(title.save()));
+      CHECK(fs::is_empty(title.save()));
+      CHECK(title.listed() == 1);
+      CHECK(title.Close("save") == X_ERROR_SUCCESS);
+    });
+  }
+}
+
+TEST_CASE("xam content: files the title left open do not keep the old save", "[xam][content]") {
+  WithOldSave([](Title& title) {
+    REQUIRE(title.Create("save", 3) == X_ERROR_SUCCESS);
+    rex::filesystem::File* file = nullptr;
+    auto action = rex::filesystem::FileAction::kDoesNotExist;
+    REQUIRE(kernel_state()->file_system()->OpenFile(
+                nullptr, "save:\\two", rex::filesystem::FileDisposition::kOpen,
+                rex::filesystem::FileAccess::kGenericRead, false, true, &file, &action) == 0);
+    // Only the title's handle holds it.
+    rex::system::object_ref<rex::system::XFile>(new rex::system::XFile(kernel_state(), file, true));
+
+    CHECK(title.Create("save", kCreateAlways) == X_ERROR_SUCCESS);
+    CHECK(title.disposition == kCreated);
+    CHECK(fs::is_empty(title.save()));
+    CHECK(title.Close("save") == X_ERROR_SUCCESS);
+  });
+}
+
+TEST_CASE("xam content: a save set aside comes back, or is deleted", "[xam][content]") {
+  WithOldSave([](Title& title) {
+    auto& manager = *kernel_state()->content_manager();
+    const uint64_t xuid = kernel_state()->user_profile()->xuid();
+    XCONTENT_AGGREGATE_DATA data{};
+    data.content_type = rex::system::XContentType::kSavedGame;
+    data.set_file_name("save");
+    data.title_id = 0;
+    const fs::path replaced = title.parent() / "Replaced";
+
+    // The new one could not be made.
+    REQUIRE(manager.SetContentAside(xuid, data));
+    CHECK_FALSE(fs::exists(title.save()));
+    CHECK(title.listed() == 0);
+    manager.RestoreContentSetAside(xuid, data);
+    CheckOldSaveIsWhole(title);
+    CHECK(title.listed() == 1);
+
+    // One that could not be deleted last time goes with the next.
+    fs::create_directories(replaced / "00000001" / "save");
+    Put(replaced / "00000001" / "save" / "older", "older");
+    CHECK(title.Create("save", kCreateAlways) == X_ERROR_SUCCESS);
+    CHECK(title.disposition == kCreated);
+    CHECK(fs::is_empty(title.save()));
+    CHECK_FALSE(fs::exists(replaced));
+    CHECK(title.Close("save") == X_ERROR_SUCCESS);
+  });
+}
+
+#if REX_PLATFORM_WIN32
+// Elsewhere a file in use can be deleted, and its folder moved.
+TEST_CASE("xam content: a save with a file in use is not lost, and can be saved to",
+          "[xam][content]") {
+  // As a backup program holds it, and as one that lets others delete it.
+  for (const DWORD share : {FILE_SHARE_READ | FILE_SHARE_WRITE,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE}) {
+    for (const uint32_t flags : {kCreateAlways, kTruncateExisting}) {
+      WithOldSave([share, flags](Title& title) {
+        const HANDLE held = ::CreateFileW((title.save() / "two").c_str(), GENERIC_READ, share,
+                                          nullptr, OPEN_EXISTING, 0, nullptr);
+        REQUIRE(held != INVALID_HANDLE_VALUE);
+        CHECK(title.Create("save", flags) == X_ERROR_SUCCESS);
+        CHECK(title.disposition == kOpened);
+        CheckOldSaveIsWhole(title);
+        // The title can write its new save.
+        Put(title.save() / "two", "new two");
+        CHECK(Get(title.save() / "two") == "new two");
+        CHECK(title.listed() == 1);
+        ::CloseHandle(held);
+        CHECK(title.Close("save") == X_ERROR_SUCCESS);
+
+        // The next one replaces it.
+        CHECK(title.Create("save", flags) == X_ERROR_SUCCESS);
+        CHECK(title.disposition == kCreated);
+        CHECK(fs::is_empty(title.save()));
+        CHECK(title.Close("save") == X_ERROR_SUCCESS);
+      });
+    }
+  }
+}
+#endif
+
+TEST_CASE("xam content: a save that is open under another name is left alone", "[xam][content]") {
+  WithOldSave([](Title& title) {
+    REQUIRE(title.Create("first", 3) == X_ERROR_SUCCESS);
+    CHECK(title.Create("second", kCreateAlways) == X_ERROR_ACCESS_DENIED);
+    CheckOldSaveIsWhole(title);
+    CHECK(title.Close("first") == X_ERROR_SUCCESS);
+  });
+}

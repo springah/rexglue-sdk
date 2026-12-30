@@ -154,6 +154,17 @@ u32 xeXamContentCreate(u32 user_index, mapped_string root_name, mapped_void cont
               license_mask_ptr](uint32_t& extended_error, uint32_t& length) -> X_RESULT {
     X_RESULT result = X_ERROR_INVALID_PARAMETER;
     kDispositionState disposition = kDispositionState::Unknown;
+    bool set_aside = false;
+    // New content in place of the old: the old is deleted only once the new is there. With a file
+    // in use by another program it stays, whole, and the title gets it to write to.
+    const auto replace = [&] {
+      if (content_manager->IsContentOpen(content_data)) {
+        result = X_ERROR_ACCESS_DENIED;
+        return;
+      }
+      set_aside = content_manager->SetContentAside(xuid, content_data);
+      disposition = set_aside ? kDispositionState::Create : kDispositionState::Open;
+    };
     switch (flags & 0xF) {
       case 1:  // CREATE_NEW
                // Fail if exists.
@@ -168,12 +179,11 @@ u32 xeXamContentCreate(u32 user_index, mapped_string root_name, mapped_void cont
         // Close any existing mount under this root name first.
         // Games may reuse the same root without explicitly closing.
         content_manager->CloseContent(root_name);
-        if (content_manager->ContentExists(xuid, content_data) &&
-            content_manager->DeleteContent(xuid, content_data) != X_ERROR_SUCCESS) {
-          result = X_ERROR_ACCESS_DENIED;
-          break;
+        if (content_manager->ContentExists(xuid, content_data)) {
+          replace();
+        } else {
+          disposition = kDispositionState::Create;
         }
-        disposition = kDispositionState::Create;
         break;
       case 3:  // OPEN_EXISTING
                // Open only if exists.
@@ -197,11 +207,7 @@ u32 xeXamContentCreate(u32 user_index, mapped_string root_name, mapped_void cont
           result = X_ERROR_PATH_NOT_FOUND;
         } else {
           content_manager->CloseContent(root_name);
-          if (content_manager->DeleteContent(xuid, content_data) != X_ERROR_SUCCESS) {
-            result = X_ERROR_ACCESS_DENIED;
-          } else {
-            disposition = kDispositionState::Create;
-          }
+          replace();
         }
         break;
       default:
@@ -214,6 +220,13 @@ u32 xeXamContentCreate(u32 user_index, mapped_string root_name, mapped_void cont
       result = content_manager->CreateContent(root_name, xuid, content_data);
       if (result == X_ERROR_SUCCESS) {
         content_manager->WriteContentHeaderFile(xuid, content_data);
+      }
+      if (set_aside) {
+        if (result == X_ERROR_SUCCESS) {
+          content_manager->DeleteContentSetAside(xuid, content_data);
+        } else {
+          content_manager->RestoreContentSetAside(xuid, content_data);
+        }
       }
     } else if (disposition == kDispositionState::Open) {
       result = content_manager->OpenContent(root_name, xuid, content_data, content_license);

@@ -155,6 +155,7 @@ endif()
 target_sources(unit_tests PRIVATE
     core/filesystem_test.cpp
     core/vfs_overwrite_test.cpp
+    kernel/content_create_test.cpp
 )
 # A program of its own: it needs a guest memory, and FFmpeg to compare with.
 add_executable(xma_context_tests audio/xma_context_test.cpp)

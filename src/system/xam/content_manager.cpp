@@ -37,6 +37,8 @@ static const char* kGameUserContentDirName = "profile";
 
 static const char* kGameContentHeaderDirName = "Headers";
 
+static const char* kReplacedContentDirName = "Replaced";
+
 static int content_device_id_ = 0;
 
 ContentPackage::ContentPackage(KernelState* kernel_state, const std::string_view root_name,
@@ -398,6 +400,65 @@ X_RESULT ContentManager::DeleteContent(uint64_t xuid, const XCONTENT_AGGREGATE_D
     return X_ERROR_SUCCESS;
   }
   return X_ERROR_FILE_NOT_FOUND;
+}
+
+std::filesystem::path ContentManager::ResolveSetAsidePath(uint64_t xuid,
+                                                          const XCONTENT_AGGREGATE_DATA& data) {
+  // Beside the content type folders, where nothing is listed to the title:
+  // content_root/xuid/title_id/Replaced/content_type/data_file_name/
+  const auto package_path = ResolvePackagePath(xuid, data);
+  const auto package_root = package_path.parent_path();
+  return package_root.parent_path() / kReplacedContentDirName / package_root.filename() /
+         package_path.filename();
+}
+
+bool ContentManager::SetContentAside(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data) {
+  auto global_lock = global_critical_region_.Acquire();
+  const auto package_path = ResolvePackagePath(xuid, data);
+  const auto aside_path = ResolveSetAsidePath(xuid, data);
+
+  // One that could not be deleted at the time.
+  std::error_code ec;
+  std::filesystem::remove_all(aside_path, ec);
+  std::filesystem::create_directories(aside_path.parent_path(), ec);
+  // All or nothing: a folder with a file in use stays where it is.
+  std::filesystem::rename(package_path, aside_path, ec);
+  if (ec) {
+    REXLOG_WARN("Content '{}' cannot be moved: {} (code {})", rex::path_to_utf8(package_path),
+                ec.message(), ec.value());
+    return false;
+  }
+  return true;
+}
+
+void ContentManager::RestoreContentSetAside(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data) {
+  auto global_lock = global_critical_region_.Acquire();
+  const auto package_path = ResolvePackagePath(xuid, data);
+  const auto aside_path = ResolveSetAsidePath(xuid, data);
+  // What there is of the new content; nothing was written to it yet.
+  std::error_code ec;
+  std::filesystem::remove_all(package_path, ec);
+  std::filesystem::rename(aside_path, package_path, ec);
+  if (ec) {
+    REXLOG_ERROR("Content '{}' could not be moved back and is in '{}': {} (code {})",
+                 rex::path_to_utf8(package_path), rex::path_to_utf8(aside_path), ec.message(),
+                 ec.value());
+  }
+}
+
+void ContentManager::DeleteContentSetAside(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data) {
+  auto global_lock = global_critical_region_.Acquire();
+  const auto aside_path = ResolveSetAsidePath(xuid, data);
+  std::error_code ec;
+  std::filesystem::remove_all(aside_path, ec);
+  if (ec) {
+    REXLOG_WARN("Replaced content '{}' could not be deleted yet: {} (code {})",
+                rex::path_to_utf8(aside_path), ec.message(), ec.value());
+    return;
+  }
+  // The folders above it, if they are empty now.
+  std::filesystem::remove(aside_path.parent_path(), ec);
+  std::filesystem::remove(aside_path.parent_path().parent_path(), ec);
 }
 
 X_RESULT ContentManager::UnmountContent(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data) {
