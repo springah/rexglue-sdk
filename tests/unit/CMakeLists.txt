@@ -11,6 +11,7 @@ add_executable(unit_tests
     core/stream_test.cpp
     core/byte_order_test.cpp
     core/chrono_test.cpp
+    core/message_boxes_off_test.cpp
     codegen/config_test.cpp
     codegen/template_registry_test.cpp
     ppc/import_function_test.cpp

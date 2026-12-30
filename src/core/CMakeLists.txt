@@ -18,6 +18,7 @@ add_library(rexcore OBJECT
     ring_buffer.cpp
     sha256.cpp
     string_buffer.cpp
+    system.cpp
     threading.cpp
     timer_queue.cpp
     utf8.cpp

@@ -11,12 +11,17 @@
 #endif
 #include <windows.h>
 
+#include <rex/logging.h>
 #include <rex/string.h>
 #include <rex/system.h>
 
 namespace rex {
 
 void ShowSimpleMessageBox(SimpleMessageBoxType type, std::string_view message) {
+  if (MessageBoxesOff()) {
+    REXLOG_WARN("message box (not shown): {}", message);
+    return;
+  }
   UINT flags = MB_OK | MB_TOPMOST | MB_SETFOREGROUND;
   const wchar_t* title = L"ReXGlue";
   switch (type) {

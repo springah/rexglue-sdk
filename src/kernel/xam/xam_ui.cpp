@@ -15,6 +15,7 @@
 #include <rex/process_exit.h>
 #include <rex/runtime.h>
 #include <rex/string.h>
+#include <rex/system.h>
 #include <rex/system/flags.h>
 #include <rex/system/kernel_state.h>
 
@@ -654,7 +655,7 @@ void XamShowDirtyDiscErrorUI_entry(u32 user_index) {
 
   const Runtime* emulator = REX_KERNEL_STATE()->emulator();
   ui::ImGuiDrawer* imgui_drawer = emulator->imgui_drawer();
-  if (imgui_drawer) {
+  if (imgui_drawer && !rex::MessageBoxesOff()) {
     xeXamDispatchDialog<MessageBoxDialog>(
         new MessageBoxDialog(imgui_drawer, "Disc Read Error",
                              "There's been an issue reading content from the game disc.\nThis is "
@@ -662,7 +663,7 @@ void XamShowDirtyDiscErrorUI_entry(u32 user_index) {
                              {"OK"}, 0),
         [](MessageBoxDialog*) -> X_RESULT { return X_ERROR_SUCCESS; }, 0);
   } else {
-    // No UI available - log prominently and pause to let user see the error
+    // No UI available, or none wanted (MessageBoxesOff): the log alone says it.
     REXKRNL_ERROR("===========================================");
     REXKRNL_ERROR("FATAL: Disc Read Error (no UI to display)");
     REXKRNL_ERROR("Check that all game content files are present");
