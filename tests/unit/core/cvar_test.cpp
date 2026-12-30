@@ -98,9 +98,34 @@ TEST_CASE("cvar SetFlagByName and GetFlagByName string API", "[cvar]") {
     CHECK(rex::cvar::GetFlagByName("test_string_flag") == "test value");
   }
 
-  SECTION("Unknown flag returns false") {
-    CHECK_FALSE(rex::cvar::SetFlagByName("nonexistent_flag", "value"));
-    CHECK(rex::cvar::GetFlagByName("nonexistent_flag").empty());
+  SECTION("A flag that is not registered yet gets the value when it registers") {
+    rex::cvar::testing::ResetAllForTesting();
+    char argv0[] = "cvar_test";
+    char* argv[] = {argv0};
+    rex::cvar::Init(1, argv);
+
+    CHECK(rex::cvar::SetFlagByName("test_late_flag", "value"));
+    CHECK(rex::cvar::GetFlagInfo("test_late_flag") == nullptr);
+    CHECK(rex::cvar::GetFlagByName("test_late_flag").empty());
+
+    std::string value = "default";
+    {
+      rex::cvar::FlagRegistrar registrar({
+          .name = "test_late_flag",
+          .type = rex::cvar::FlagType::String,
+          .category = "Test",
+          .description = "Late registered test flag",
+          .setter =
+              [&value](std::string_view new_value) {
+                value = new_value;
+                return true;
+              },
+          .getter = [&value]() { return value; },
+          .default_value = "default",
+      });
+      CHECK(rex::cvar::GetFlagByName("test_late_flag") == "value");
+    }
+    rex::cvar::testing::ResetAllForTesting();
   }
 }
 
