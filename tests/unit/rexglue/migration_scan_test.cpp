@@ -31,11 +31,17 @@ struct TempProject {
 
   // The bytes as given, as the tool itself writes the file: text mode would turn
   // "\n" into "\r\n" on Windows.
-  void writeRexglueCmake(const std::string& content) const {
-    std::ofstream f(root / "generated" / "rexglue.cmake", std::ios::binary);
+  void writeBytes(const fs::path& rel, const std::string& content) const {
+    fs::create_directories((root / rel).parent_path());
+    std::ofstream f(root / rel, std::ios::binary);
     f << content;
   }
 
+  void writeRexglueCmake(const std::string& content) const {
+    writeBytes(fs::path("generated") / "rexglue.cmake", content);
+  }
+
+  // Line ends as an editor on this system writes them.
   void writeFile(const fs::path& rel, const std::string& content) const {
     fs::create_directories((root / rel).parent_path());
     std::ofstream f(root / rel);
@@ -197,6 +203,36 @@ TEST_CASE("MigrationScan: ScanSourceIncludeRewrites drops duplicate when _init.h
   }
   CHECK(init_count == 1u);
   CHECK(entries[0].rendered_content.find("int main()") != std::string::npos);
+}
+
+TEST_CASE("MigrationScan: ScanSourceIncludeRewrites keeps the line ends of a CRLF file",
+          "[rexglue][migration_scan]") {
+  TempProject tp;
+
+  SECTION("renamed") {
+    tp.writeBytes("src/main.cpp",
+                  "#include \"generated/mygame_config.h\"\r\n"
+                  "int main() { return 0; }\r\n");
+
+    auto entries = rexglue::cli::ScanSourceIncludeRewrites(tp.root, "mygame");
+    REQUIRE(entries.size() == 1u);
+    CHECK(entries[0].rendered_content ==
+          "#include \"generated/mygame_init.h\"\r\n"
+          "int main() { return 0; }\r\n");
+  }
+
+  SECTION("duplicate dropped") {
+    tp.writeBytes("src/main.cpp",
+                  "#include \"generated/mygame_config.h\"\r\n"
+                  "#include \"generated/mygame_init.h\"\r\n"
+                  "int main() { return 0; }\r\n");
+
+    auto entries = rexglue::cli::ScanSourceIncludeRewrites(tp.root, "mygame");
+    REQUIRE(entries.size() == 1u);
+    CHECK(entries[0].rendered_content ==
+          "#include \"generated/mygame_init.h\"\r\n"
+          "int main() { return 0; }\r\n");
+  }
 }
 
 TEST_CASE("MigrationScan: ScanSourceIncludeRewrites no-op when no _config.h reference",

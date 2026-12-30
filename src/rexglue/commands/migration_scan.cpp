@@ -373,7 +373,8 @@ std::vector<OverwriteEntry> ScanSourceIncludeRewrites(const fs::path& project_ro
   std::string new_basename = names.snake_case + "_init.h";
   std::string new_basename_lc = ToLower(new_basename);
 
-  static const std::regex include_re(R"(^(\s*#\s*include\s*[<"])([^>"]+)([>"].*)$)");
+  // The rest of the line may end in "\r", which "." does not take.
+  static const std::regex include_re(R"(^(\s*#\s*include\s*[<"])([^>"]+)([>"][^\n]*)$)");
   auto extract_target = [&](const std::string& line) -> std::optional<std::string> {
     std::smatch m;
     if (!std::regex_search(line, m, include_re))
