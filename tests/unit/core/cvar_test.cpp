@@ -409,9 +409,9 @@ TEST_CASE("cvar TOML serialization", "[cvar]") {
 
   auto toml = rex::cvar::SerializeToTOML();
 
-  // Should contain modified flags
-  CHECK(toml.find("test_int32_flag = 999") != std::string::npos);
-  CHECK(toml.find("test_string_flag = \"custom\"") != std::string::npos);
+  // Should contain modified flags, strings without quotes (the file is an INI)
+  CHECK(toml.find("test_int32_flag = 999\n") != std::string::npos);
+  CHECK(toml.find("test_string_flag = custom\n") != std::string::npos);
 
   // Should not contain flags at default
   CHECK(toml.find("test_bool_flag") == std::string::npos);
@@ -592,8 +592,14 @@ TEST_CASE("cvar SaveConfig", "[cvar]") {
           std::string((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
     }
 
-    CHECK(content.find("test_int32_flag = 777") != std::string::npos);
-    CHECK(content.find("test_string_flag = \"saved_value\"") != std::string::npos);
+    CHECK(content.find("test_int32_flag = 777\n") != std::string::npos);
+    CHECK(content.find("test_string_flag = saved_value\n") != std::string::npos);
+
+    // What was saved is what a later start reads
+    rex::cvar::testing::ResetAllForTesting();
+    rex::cvar::LoadConfig(save_path);
+    CHECK(REXCVAR_GET(test_int32_flag) == 777);
+    CHECK(REXCVAR_GET(test_string_flag) == "saved_value");
 
     std::filesystem::remove(save_path);
   }
