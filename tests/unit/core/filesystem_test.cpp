@@ -12,6 +12,13 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <rex/filesystem.h>
+#include <rex/platform.h>
+
+#if REX_PLATFORM_WIN32
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
 
 using rex::filesystem::FileAccess;
 using rex::filesystem::FileHandle;
@@ -23,8 +30,14 @@ constexpr std::string_view kPayload = "rexglue";
 class ScopedTempFile {
  public:
   ScopedTempFile() {
+    // By the process: ctest may run several of these tests at a time, each in one of its own.
+#if REX_PLATFORM_WIN32
+    const auto process = std::to_string(::GetCurrentProcessId());
+#else
+    const auto process = std::to_string(::getpid());
+#endif
     path_ = std::filesystem::temp_directory_path() /
-            ("rexglue_filesystem_test_" + std::to_string(counter_++) + ".bin");
+            ("rexglue_filesystem_test_" + process + "_" + std::to_string(counter_++) + ".bin");
     FILE* file = rex::filesystem::OpenFile(path_, "wb");
     REQUIRE(file != nullptr);
     fwrite(kPayload.data(), 1, kPayload.size(), file);
