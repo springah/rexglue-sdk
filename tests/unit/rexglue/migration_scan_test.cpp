@@ -16,14 +16,15 @@
 #include <string>
 #include <unordered_set>
 
+#include "test_temp_path.h"
+
 namespace fs = std::filesystem;
 
 namespace {
 
 struct TempProject {
   fs::path root;
-  explicit TempProject(const std::string& tag = "migration_scan_test")
-      : root(fs::temp_directory_path() / tag) {
+  explicit TempProject(const std::string& tag = "migration_scan_test") : root(UniqueTempPath(tag)) {
     fs::remove_all(root);
     fs::create_directories(root / "generated");
   }

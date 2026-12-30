@@ -15,13 +15,15 @@
 #include <filesystem>
 #include <fstream>
 
+#include "test_temp_path.h"
+
 namespace fs = std::filesystem;
 
 namespace {
 
 struct TempDir {
   fs::path path;
-  TempDir() : path(fs::temp_directory_path() / "manifest_test") {
+  TempDir() : path(UniqueTempPath("manifest_test")) {
     fs::remove_all(path);
     fs::create_directories(path);
   }

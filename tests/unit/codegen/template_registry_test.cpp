@@ -13,11 +13,13 @@
 #include <fstream>
 #include <algorithm>
 
+#include "test_temp_path.h"
+
 namespace fs = std::filesystem;
 
 // Helper to create a temp directory for test overrides
 static fs::path CreateTempDir() {
-  auto tmp = fs::temp_directory_path() / "rex_template_test";
+  auto tmp = UniqueTempPath("rex_template_test");
   fs::create_directories(tmp);
   return tmp;
 }
