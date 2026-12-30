@@ -352,6 +352,7 @@ void SDLInputDriver::StopForcesForExit() {
   };
   const auto done = std::make_shared<Done>();
   std::thread([this, done]() {
+    PadRumble::Clock::duration stop_left{};
     for (int i = 0; i < 40; ++i) {
       if (std::unique_lock<std::mutex> guard(controllers_mutex_, std::try_to_lock);
           guard.owns_lock()) {
@@ -360,13 +361,20 @@ void SDLInputDriver::StopForcesForExit() {
         // the process is gone. SDL sends nothing to a pad that is still.
         for (ControllerState& controller : controllers_) {
           if (controller.sdl) {
-            SDL_RumbleGamepad(controller.sdl, 0, 0, 0);
+            const bool taken = SDL_RumbleGamepad(controller.sdl, 0, 0, 0);
+            const auto now = PadRumble::Clock::now();
+            if (taken) {
+              controller.rumble.Sent(false, now);
+            }
+            stop_left = std::max(stop_left, controller.rumble.StopLeft(now));
           }
         }
         break;
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
+    // Without the lock, and within the half second below like all of this.
+    WaitForRumbleStop(stop_left, SDL_UpdateGamepads);
     std::lock_guard<std::mutex> lock(done->mutex);
     done->done = true;
     done->wake.notify_all();
@@ -633,6 +641,8 @@ X_RESULT SDLInputDriver::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibrat
 #if SDL_VERSION_ATLEAST(2, 0, 9)
   if (SDL_RumbleGamepad(controller->sdl, vibration->left_motor_speed, vibration->right_motor_speed,
                         0)) {
+    controller->rumble.Sent(vibration->left_motor_speed != 0 || vibration->right_motor_speed != 0,
+                            PadRumble::Clock::now());
     return X_ERROR_FUNCTION_FAILED;
   } else {
     return X_ERROR_SUCCESS;

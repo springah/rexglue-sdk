@@ -20,6 +20,7 @@
 #include <vector>
 
 #include <rex/input/input_driver.h>
+#include <rex/input/sdl/sdl_rumble_stop.h>
 #include <rex/input/sdl/sdl_wheel.h>
 
 #include <SDL3/SDL.h>
@@ -74,6 +75,7 @@ class SDLInputDriver final : public InputDriver, public rex::ui::WindowListener 
     X_INPUT_STATE state;
     bool state_changed;
     bool is_active;
+    PadRumble rumble;
   };
 
   enum class RepeatState {

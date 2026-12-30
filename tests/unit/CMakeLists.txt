@@ -17,6 +17,7 @@ add_executable(unit_tests
     codegen/template_registry_test.cpp
     ppc/import_function_test.cpp
     ppc/stack_test.cpp
+    input/sdl_rumble_stop_test.cpp
     system/guest_path_test.cpp
     system/disc_error_test.cpp
     system/achievement_manager_test.cpp
