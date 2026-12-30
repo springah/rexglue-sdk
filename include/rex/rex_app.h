@@ -284,6 +284,7 @@ class ReXApp : public ui::WindowedApp, public ui::WindowListener, public ui::Win
   // WindowedApp overrides
   bool OnInitialize() override;
   void OnDestroy() override;
+  bool EndsProcessItself() const final { return true; }
 
   // WindowListener overrides
   void OnClosing(ui::UIEvent& e) override;

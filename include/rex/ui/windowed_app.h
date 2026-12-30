@@ -85,6 +85,12 @@ class WindowedApp {
     OnDestroy();
   }
 
+  // For an app that ends the process itself when its window closes, as ReXApp does. If
+  // its message loop returns all the same, the entry point takes it down with a time
+  // limit and ends the process without static destructors and atexit code. Any other app
+  // gets the time it needs then, and main returns.
+  virtual bool EndsProcessItself() const { return false; }
+
  protected:
   // Positional options should be initialized in the constructor if needed.
   // Cvars will not have been initialized with the arguments at the moment of

@@ -37,7 +37,7 @@
 
 namespace {
 
-int RunWindowedApp(int argc, char** argv) {
+int RunWindowedApp(int argc, char** argv, bool& return_from_main) {
   auto remaining = rex::cvar::Init(argc, argv);
   rex::cvar::ApplyEnvironment();
   rex::InitLoggingEarly();
@@ -67,12 +67,19 @@ int RunWindowedApp(int argc, char** argv) {
     }
     app->SetParsedArguments(std::move(parsed));
 
-    result = app->OnInitialize() ? app_context.RunMainMessageLoop() : EXIT_FAILURE;
+    const bool started = app->OnInitialize();
+    result = started ? app_context.RunMainMessageLoop() : EXIT_FAILURE;
 
-    // A start that failed comes here, before or after its window was up (a window that is
-    // closed ends the process itself). The callers end it as every other close does.
-    rex::BeginExitWatch(result);
-    rex::SetExitStep("taking the app down after its start failed");
+    if (started && !app->EndsProcessItself()) {
+      // The normal end of a plain app: its teardown may take its time.
+      return_from_main = true;
+    } else {
+      // A start that failed comes here, before or after its window was up (a ReXApp whose
+      // window is closed ends the process itself). RunAndEnd ends it as every other close
+      // does.
+      rex::BeginExitWatch(result);
+      rex::SetExitStep("taking the app down after its start failed");
+    }
     app->InvokeOnDestroy();
   }
 
@@ -80,6 +87,19 @@ int RunWindowedApp(int argc, char** argv) {
   CoUninitialize();
 #endif
 
+  return result;
+}
+
+// Returns only after the normal end of a plain app, for its static destructors and atexit
+// code. Every other end is not by returning: that would run the exit code of every DLL
+// (see EndProcess).
+int RunAndEnd(int argc, char** argv) {
+  bool return_from_main = false;
+  const int result = RunWindowedApp(argc, argv, return_from_main);
+  if (!return_from_main) {
+    rex::FlushAndEndProcess(result);
+  }
+  rex::FlushLogging();
   return result;
 }
 
@@ -126,14 +146,13 @@ int WINAPI wWinMain(HINSTANCE hinstance, HINSTANCE hinstance_prev, LPWSTR comman
   for (auto& s : utf8_args) {
     argv_ptrs.push_back(s.data());
   }
-  // Not by returning: that would run the exit code of every DLL (see EndProcess).
-  rex::FlushAndEndProcess(RunWindowedApp(static_cast<int>(argv_ptrs.size()), argv_ptrs.data()));
+  return RunAndEnd(static_cast<int>(argv_ptrs.size()), argv_ptrs.data());
 }
 
 #else
 
 int main(int argc, char* argv[]) {
-  rex::FlushAndEndProcess(RunWindowedApp(argc, argv));
+  return RunAndEnd(argc, argv);
 }
 
 #endif

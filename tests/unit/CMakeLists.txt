@@ -114,6 +114,21 @@ catch_discover_tests(process_exit_tests
         TIMEOUT 120
 )
 
+# How the SDL3 entry point ends an app. A program of its own: the test takes in
+# windowed_app_main_sdl.cpp whole, with a message loop that is made up, and starts
+# itself again as the app. It opens no window.
+add_executable(windowed_app_end_tests ui/windowed_app_end_test.cpp
+    ${PROJECT_SOURCE_DIR}/src/ui/windowed_app_context.cpp)
+target_include_directories(windowed_app_end_tests PRIVATE ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(windowed_app_end_tests PRIVATE rexcore SDL3::SDL3 Catch2::Catch2
+    $<$<BOOL:${WIN32}>:ws2_32>)
+catch_discover_tests(windowed_app_end_tests
+    TEST_PREFIX "unit."
+    PROPERTIES
+        LABELS "unit"
+        TIMEOUT 60
+)
+
 # The wheel's forces, on a made-up device. A program of its own: the test takes
 # in sdl_wheel.cpp whole, with SDL's haptic calls and clock replaced, and so
 # links rexcore itself and no runtime that has a second copy of both.
