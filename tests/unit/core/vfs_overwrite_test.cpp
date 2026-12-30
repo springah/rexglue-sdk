@@ -9,14 +9,25 @@
 
 #include <rex/filesystem.h>
 #include <rex/filesystem/devices/host_path_device.h>
+#include <rex/filesystem/devices/host_path_entry.h>
 #include <rex/filesystem/entry.h>
 #include <rex/filesystem/vfs.h>
+#include <rex/platform.h>
+#include <rex/system/xam/content_manager.h>
 
+#if REX_PLATFORM_WIN32
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
+
+using rex::X_RESULT;
 using rex::X_STATUS;
 using rex::filesystem::FileAccess;
 using rex::filesystem::FileAction;
 using rex::filesystem::FileDisposition;
 using rex::filesystem::HostPathDevice;
+using rex::filesystem::HostPathEntry;
 using rex::filesystem::VirtualFileSystem;
 
 namespace {
@@ -29,8 +40,14 @@ constexpr std::string_view kOriginal = "AAAA";
 class ScopedStore {
  public:
   ScopedStore() {
+    // By the process: ctest may run several of these tests at a time, each in one of its own.
+#if REX_PLATFORM_WIN32
+    const auto process = std::to_string(::GetCurrentProcessId());
+#else
+    const auto process = std::to_string(::getpid());
+#endif
     root_ = std::filesystem::temp_directory_path() /
-            ("rexglue_vfs_overwrite_" + std::to_string(counter_++));
+            ("rexglue_vfs_overwrite_" + process + "_" + std::to_string(counter_++));
     std::error_code ec;
     std::filesystem::remove_all(root_, ec);
     std::filesystem::create_directories(root_, ec);
@@ -122,3 +139,50 @@ TEST_CASE("VFS overwrite of a file held open by a reader keeps the file", "[file
 
   CHECK(std::filesystem::exists(store.host_path()));
 }
+
+TEST_CASE("VFS overwrite does not empty a file put in place of the title's", "[filesystem][vfs]") {
+  ScopedStore store;
+  const auto own = store.host_path().parent_path() / "own.dat";
+  FILE* file = rex::filesystem::OpenFile(own, "wb");
+  REQUIRE(file != nullptr);
+  fwrite("mine", 1, 4, file);
+  fclose(file);
+  auto* entry = dynamic_cast<HostPathEntry*>(store.vfs().ResolvePath(kGuestPath));
+  REQUIRE(entry != nullptr);
+  REQUIRE(entry->RedirectToHostFile(own));
+
+  rex::filesystem::File* writer = nullptr;
+  FileAction action = FileAction::kDoesNotExist;
+  REQUIRE(store.vfs().OpenFile(nullptr, kGuestPath, FileDisposition::kOverwriteIf,
+                               FileAccess::kGenericWrite, false, true, &writer,
+                               &action) == X_STATUS_SUCCESS);
+  CHECK(action == FileAction::kOverwritten);
+  writer->Destroy();
+
+  CHECK(std::filesystem::file_size(own) == 4);
+  CHECK(std::filesystem::file_size(store.host_path()) == 0);
+}
+
+#if REX_PLATFORM_WIN32
+// Elsewhere an open file can be deleted.
+TEST_CASE("Saved content that cannot be deleted is reported as such", "[filesystem][content]") {
+  ScopedStore store;
+  rex::system::xam::XCONTENT_AGGREGATE_DATA data{};
+  data.content_type = rex::system::XContentType::kSavedGame;
+  data.set_file_name("save");
+  data.title_id = 0x12345678;
+  const auto root = store.host_path().parent_path();
+  rex::system::xam::ContentManager manager(nullptr, root);
+  const auto package = root / "0000000000000001" / "12345678" / "00000001" / "save";
+  REQUIRE(std::filesystem::create_directories(package));
+  REQUIRE(manager.ContentExists(1, data));
+
+  FILE* held = rex::filesystem::OpenFile(package / "data", "wb");
+  REQUIRE(held != nullptr);
+  CHECK(manager.DeleteContent(1, data) == X_ERROR_ACCESS_DENIED);
+  CHECK(manager.ContentExists(1, data));
+  fclose(held);
+  CHECK(manager.DeleteContent(1, data) == X_ERROR_SUCCESS);
+  CHECK_FALSE(manager.ContentExists(1, data));
+}
+#endif

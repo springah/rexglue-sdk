@@ -124,6 +124,11 @@ bool HostPathEntry::Truncate() {
   if (is_read_only() || (attributes_ & kFileAttributeDirectory)) {
     return false;
   }
+  if (!original_host_path_.empty()) {
+    // The file put in place of the title's own belongs to the player: never emptied. The caller
+    // deletes and makes the title's own file again instead.
+    return false;
+  }
   auto file_handle = rex::filesystem::FileHandle::OpenExisting(
       host_path_, FileAccess::kGenericWrite,
       static_cast<HostPathDevice*>(device_)->allow_share_delete());
