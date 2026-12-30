@@ -99,7 +99,7 @@ struct Rig {
   // Never destroyed: SDL's event watch holds the driver, as it does at a real exit.
   SDLInputDriver* driver = nullptr;
 
-  Rig() {
+  explicit Rig(bool can_rumble = true) {
     // Leaves the real pads and wheels of this machine alone.
     SDL_SetHint(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT, "0x1209/0x0001");
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
@@ -121,18 +121,19 @@ struct Rig {
     desc.name = "Made-up pad";
     desc.userdata = &pad;
     desc.Update = KeepsBack::Update;
-    desc.Rumble = KeepsBack::Rumble;
+    desc.Rumble = can_rumble ? KeepsBack::Rumble : nullptr;
     id = SDL_AttachVirtualJoystick(&desc);
     REQUIRE(id != 0);
     SDL_PumpEvents();
   }
   ~Rig() { SDL_DetachVirtualJoystick(id); }
 
-  void Rumble(uint16_t strength) {
+  X_RESULT Answer(uint32_t user, uint16_t strength) {
     rex::input::X_INPUT_VIBRATION vibration{};
     vibration.left_motor_speed = strength;
-    REQUIRE(driver->SetState(0, &vibration) != X_ERROR_DEVICE_NOT_CONNECTED);
+    return driver->SetState(user, &vibration);
   }
+  void Rumble(uint16_t strength) { REQUIRE(Answer(0, strength) == X_ERROR_SUCCESS); }
   // As the last thing before the process ends: how long it took.
   Clock::duration Stop() {
     const auto start = Clock::now();
@@ -173,4 +174,35 @@ TEST_CASE("driver rumble stop: a pad that is still costs no wait", "[input][rumb
   rig.Stop();
   CHECK(rig.pad.updates == 0);
   CHECK(rig.pad.writes == 0);
+}
+
+TEST_CASE("driver rumble answer: success for a connected pad", "[input][rumble]") {
+  Rig rig;
+  CHECK(rig.Answer(0, 1000) == X_ERROR_SUCCESS);
+  CHECK(rig.pad.asked == 1000);
+  CHECK(rig.Answer(0, 0) == X_ERROR_SUCCESS);
+  CHECK(rig.pad.asked == 0);
+}
+
+TEST_CASE("driver rumble answer: success for a pad that cannot rumble", "[input][rumble]") {
+  Rig rig(false);
+  CHECK(rig.Answer(0, 1000) == X_ERROR_SUCCESS);
+  CHECK(rig.Answer(0, 0) == X_ERROR_SUCCESS);
+  // SDL took no rumble, so the exit has none to wait for.
+  rig.pad.updates = 0;
+  rig.Stop();
+  CHECK(rig.pad.updates == 0);
+}
+
+TEST_CASE("driver rumble answer: not connected without a pad", "[input][rumble]") {
+  Rig rig;
+  CHECK(rig.Answer(1, 1000) == X_ERROR_DEVICE_NOT_CONNECTED);
+  CHECK(rig.Answer(1, 0) == X_ERROR_DEVICE_NOT_CONNECTED);
+  CHECK(rig.pad.asked == 0);
+
+  // The first player's pad goes.
+  CHECK(rig.Answer(0, 0) == X_ERROR_SUCCESS);
+  SDL_DetachVirtualJoystick(rig.id);
+  SDL_PumpEvents();
+  CHECK(rig.Answer(0, 1000) == X_ERROR_DEVICE_NOT_CONNECTED);
 }

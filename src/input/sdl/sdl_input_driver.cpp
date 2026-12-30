@@ -643,13 +643,11 @@ X_RESULT SDLInputDriver::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibrat
                         0)) {
     controller->rumble.Sent(vibration->left_motor_speed != 0 || vibration->right_motor_speed != 0,
                             PadRumble::Clock::now());
-    return X_ERROR_FUNCTION_FAILED;
-  } else {
-    return X_ERROR_SUCCESS;
   }
-#else
-  return X_ERROR_SUCCESS;
 #endif
+  // Also when SDL refused: a pad that cannot rumble is connected all the same, and this
+  // driver says no only for a player without a pad.
+  return X_ERROR_SUCCESS;
 }
 
 X_RESULT SDLInputDriver::GetKeystroke(uint32_t users, uint32_t flags,
