@@ -47,6 +47,7 @@ if(WIN32)
         threading_win.cpp
     )
     target_compile_definitions(rexcore PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_link_libraries(rexcore PUBLIC version)
 elseif(APPLE)
     target_sources(rexcore PRIVATE
         atomic_posix.cpp

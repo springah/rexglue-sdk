@@ -13,6 +13,7 @@
 
 #include <filesystem>
 #include <optional>
+#include <string>
 #include <string_view>
 
 #include <rex/platform.h>
@@ -45,6 +46,14 @@ bool MessageBoxesOff();
 bool MessageBoxesOff(std::optional<std::string_view> no_boxes,
                      std::optional<std::string_view> update_test_url);
 
+// The name a player knows the program by: on Windows the ProductName in its version
+// information. "" without one, and on other systems.
+std::string ProgramName();
+
+// What a message box is titled: the program's name, else the window's title, else "ReXGlue".
+std::string MessageBoxTitle(std::string_view program_name, std::string_view window_title = {});
+
+// Titled with the program's name.
 // This is expected to block the caller until the message box is closed. On Windows, with
 // MessageBoxesOff(), there is no box and the text goes to the log. Elsewhere there never
 // is one: the text goes to the error output.

@@ -12,6 +12,10 @@
 
 namespace rex {
 
+std::string ProgramName() {
+  return "";
+}
+
 // TODO(tomc): add linux support for showing a native message box
 void ShowSimpleMessageBox(SimpleMessageBoxType type, std::string_view message) {
   const char* level = "INFO";

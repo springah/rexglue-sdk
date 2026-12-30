@@ -685,8 +685,12 @@ void XamShowDirtyDiscErrorUI_entry(u32 user_index) {
     stop_forces();
     rex::FlushLogging();
     if (notice == DiscErrorNotice::kDrawn) {
+      // The window's title is for systems whose programs carry no name (ProgramName).
+      const ui::Window* window = emulator->display_window();
+      const std::string title =
+          rex::MessageBoxTitle(rex::ProgramName(), window ? window->GetTitle() : std::string());
       xeXamDispatchDialog<MessageBoxDialog>(
-          new MessageBoxDialog(imgui_drawer, "File Error", text.box, {"OK"}, 0),
+          new MessageBoxDialog(imgui_drawer, title, text.box, {"OK"}, 0),
           [](MessageBoxDialog*) -> X_RESULT { return X_ERROR_SUCCESS; }, 0);
     } else {
       rex::ShowSimpleMessageBox(rex::SimpleMessageBoxType::Error, text.box);
