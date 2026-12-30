@@ -315,6 +315,13 @@ class XmaContext {
   uint8_t pending_output_limit_ = 0;
   uint8_t pending_start_skip_ = 0;
 
+  // Frames decoded in one work since the last one that gave samples. In a valid stream
+  // at most two follow each other without any: the first frame, whose samples come with
+  // the next one, and a loop's warm-up frame, which is skipped whole. An endless loop of
+  // damaged frames would give none for ever, with the context locked.
+  static constexpr uint32_t kMaxSilentDecodes = 16;
+  uint32_t silent_decodes_ = 0;
+
   // The title's work buffer holds the mark of a decode since the last reset.
   static constexpr uint32_t kWorkBufferMark = 0x584D4131;
   bool work_buffer_marked_ = false;

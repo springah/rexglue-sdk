@@ -137,9 +137,16 @@ bool XmaContext::Work() {
   }
 
   bool wrote_any = false;
+  silent_decodes_ = 0;
   while (remaining_subframe_blocks_in_output_buffer_ >= minimum_subframe_decode_count) {
     Decode(&data);
-    wrote_any |= Consume(&output_rb, &data) > 0;
+    if (Consume(&output_rb, &data) > 0) {
+      wrote_any = true;
+      silent_decodes_ = 0;
+    } else if (silent_decodes_ >= kMaxSilentDecodes) {
+      // The next work goes on from here.
+      break;
+    }
 
     if (!data.IsAnyInputBufferValid() || data.error_status == 4) {
       break;
@@ -588,6 +595,13 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
   const uint32_t current_input_size = GetCurrentInputBufferSize(data);
   const uint32_t current_input_packet_count = current_input_size / kBytesPerPacket;
 
+  if (data->input_buffer_read_offset >= size_t{current_input_size} * 8) {
+    REXAPU_ERROR("XmaContext {}: Input read offset {} is at or past the end of the input buffer",
+                 id(), static_cast<uint32_t>(data->input_buffer_read_offset));
+    SwapInputBuffer(data);
+    return;
+  }
+
   const int16_t packet_index = GetPacketNumber(current_input_size, data->input_buffer_read_offset);
 
   if (packet_index == -1) {
@@ -689,6 +703,7 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
   PreparePacket(packet_info.current_frame_size_, padding_start);
   const bool decoded = DecodePacket(av_context_, av_packet_, av_frame_);
   MarkWorkBuffer(*data);
+  ++silent_decodes_;
   if (decoded) {
     ConvertFrame(reinterpret_cast<const uint8_t**>(&av_frame_->data), bool(data->is_stereo),
                  decoded_frame_.data());

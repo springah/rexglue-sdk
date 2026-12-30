@@ -183,6 +183,12 @@ class Voice {
     data.Store(memory_.TranslateVirtual(context_address_));
   }
 
+  void SetReadOffset(uint32_t offset) {
+    XMA_CONTEXT_DATA data = this->data();
+    data.input_buffer_read_offset = offset;
+    data.Store(memory_.TranslateVirtual(context_address_));
+  }
+
   void SetOutputBlocks(uint32_t blocks) {
     XMA_CONTEXT_DATA data = this->data();
     data.output_buffer_block_count = blocks;
@@ -400,6 +406,50 @@ TEST_CASE("xma: an output buffer nothing was written to is not a full one", "[xm
   CHECK(data.input_buffer_0_valid == 0);
   CHECK(data.output_buffer_write_offset == 0);
   CHECK(data.output_buffer_valid == 1);
+}
+
+TEST_CASE("xma: an endless loop of two frames fills the output buffer", "[xma]") {
+  // The least a loop can hold: a warm-up frame and one that is heard.
+  const Packet packet({kNoise, kNoise});
+  Voice voice;
+  voice.Start(packet, {.start = packet.offsets[0],
+                       .end = packet.offsets[1],
+                       .count = 255,
+                       .subframe_end = 3,
+                       .subframe_skip = 4});
+  voice.Work();
+  CHECK(voice.data().output_buffer_write_offset == 12);
+  CHECK(voice.data().loop_count == 255);
+}
+
+TEST_CASE("xma: damaged input that gives no samples does not hold up the title", "[xma]") {
+  Voice voice;
+  SECTION("an endless loop with a frame that does not decode") {
+    const Packet packet({kNoise, kBroken});
+    voice.Start(
+        packet,
+        {.start = packet.offsets[0], .end = packet.offsets[1], .count = 255, .subframe_end = 3});
+  }
+  SECTION("an endless loop of one frame that is skipped whole") {
+    const Packet packet({kNoise});
+    voice.Start(packet, {.start = packet.offsets[0],
+                         .end = packet.offsets[0],
+                         .count = 255,
+                         .subframe_end = 3,
+                         .subframe_skip = 4});
+  }
+  SECTION("a read offset past the end of the input") {
+    voice.Start(Packet({kNoise}));
+    voice.SetReadOffset(2 * XmaContext::kBitsPerPacket);
+  }
+  // That it comes back is the test.
+  voice.Work();
+  voice.Work();
+  CHECK(voice.data().output_buffer_valid == 1);
+
+  voice.Recycle();
+  voice.Start(Packet({kNoise, kNoise, kNoise}));
+  CHECK(voice.Play().size() == 2 * kFrameSamples);
 }
 
 TEST_CASE("xma: an output buffer that was filled to the last block is a full one", "[xma]") {
