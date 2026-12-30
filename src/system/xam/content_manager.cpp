@@ -10,6 +10,7 @@
  */
 
 #include <array>
+#include <charconv>
 #include <cstring>
 #include <queue>
 #include <string>
@@ -46,6 +47,11 @@ static const char* kGameUserContentDirName = "profile";
 static const char* kGameContentHeaderDirName = "Headers";
 
 static const char* kReplacedContentDirName = "Replaced";
+static const char* kWaitingDirName = "Waiting";
+static const char* kDeletedDirName = "Deleted";
+
+static std::filesystem::path ReplacedFolder(const std::filesystem::path& package_path,
+                                            const char* state);
 
 static int content_device_id_ = 0;
 
@@ -159,6 +165,10 @@ std::vector<XCONTENT_AGGREGATE_DATA> ContentManager::ListContent(uint32_t device
   // Search path:
   // content_root/xuid/title_id/type_name/*
   auto package_root = ResolvePackageRoot(xuid, content_type, title_id);
+  const auto waiting = ReplacedFolder(package_root / "-", kWaitingDirName).parent_path();
+  for (const auto& file_info : rex::filesystem::ListFiles(waiting)) {
+    RecoverContent(package_root / file_info.name);
+  }
   auto file_infos = rex::filesystem::ListFiles(package_root);
   for (const auto& file_info : file_infos) {
     if (file_info.type != rex::filesystem::FileInfo::Type::kDirectory) {
@@ -196,6 +206,7 @@ std::unique_ptr<ContentPackage> ContentManager::ResolvePackage(
 
 bool ContentManager::ContentExists(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data) {
   auto path = ResolvePackagePath(xuid, data);
+  RecoverContent(path);
   return std::filesystem::exists(path);
 }
 
@@ -410,14 +421,31 @@ X_RESULT ContentManager::DeleteContent(uint64_t xuid, const XCONTENT_AGGREGATE_D
   return X_ERROR_FILE_NOT_FOUND;
 }
 
-std::filesystem::path ContentManager::ResolveSetAsidePath(uint64_t xuid,
-                                                          const XCONTENT_AGGREGATE_DATA& data) {
-  // Beside the content type folders, where nothing is listed to the title:
-  // content_root/xuid/title_id/Replaced/content_type/data_file_name/
-  const auto package_path = ResolvePackagePath(xuid, data);
+// Where content goes that new content takes the place of, beside the content type folders, where
+// nothing is listed to the title:
+// content_root/xuid/title_id/Replaced/Waiting/content_type/data_file_name/number/
+// It waits there until the new content exists. Found there without content in its place, it was
+// left by a title that ended in between, and is moved back. In "Deleted", instead of "Waiting", is
+// what may go at any time.
+static std::filesystem::path ReplacedFolder(const std::filesystem::path& package_path,
+                                            const char* state) {
   const auto package_root = package_path.parent_path();
-  return package_root.parent_path() / kReplacedContentDirName / package_root.filename() /
+  return package_root.parent_path() / kReplacedContentDirName / state / package_root.filename() /
          package_path.filename();
+}
+
+// The highest number that is a name in `folder`, 0 if there is none.
+static uint32_t LastNumber(const std::filesystem::path& folder) {
+  uint32_t last = 0;
+  for (const auto& file_info : rex::filesystem::ListFiles(folder)) {
+    const std::string name = rex::path_to_utf8(file_info.name);
+    uint32_t number = 0;
+    const auto end = name.data() + name.size();
+    if (std::from_chars(name.data(), end, number).ptr == end) {
+      last = std::max(last, number);
+    }
+  }
+  return last;
 }
 
 // Removes `folder` and those above it, up to the one for replaced content, while they are empty.
@@ -476,49 +504,93 @@ bool ContentManager::SetContentAside(uint64_t xuid, const XCONTENT_AGGREGATE_DAT
 bool ContentManager::TrySetContentAside(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data) {
   auto global_lock = global_critical_region_.Acquire();
   const auto package_path = ResolvePackagePath(xuid, data);
-  const auto aside_path = ResolveSetAsidePath(xuid, data);
+  const auto folder = ReplacedFolder(package_path, kWaitingDirName);
+  const auto waiting_path = folder / std::to_string(LastNumber(folder) + 1);
 
-  // One that could not be deleted at the time.
   std::error_code ec;
-  std::filesystem::remove_all(aside_path, ec);
-  std::filesystem::create_directories(aside_path.parent_path(), ec);
+  std::filesystem::create_directories(folder, ec);
   // All or nothing: a folder with a file in use stays where it is.
-  std::filesystem::rename(package_path, aside_path, ec);
+  std::filesystem::rename(package_path, waiting_path, ec);
   if (ec) {
     REXLOG_WARN("Content '{}' cannot be moved: {} (code {})", rex::path_to_utf8(package_path),
                 ec.message(), ec.value());
-    RemoveEmptyFolders(aside_path.parent_path());
+    RemoveEmptyFolders(folder);
     return false;
   }
+  set_aside_[package_path] = waiting_path;
   return true;
+}
+
+void ContentManager::RecoverContent(const std::filesystem::path& package_path) {
+  auto global_lock = global_critical_region_.Acquire();
+  const auto folder = ReplacedFolder(package_path, kWaitingDirName);
+  const uint32_t number = LastNumber(folder);
+  if (!number || set_aside_.count(package_path)) {
+    return;
+  }
+  for (const auto& [root_name, package] : open_packages_) {
+    if (package->package_path() == package_path) {
+      return;
+    }
+  }
+  // Content in its place stays, unless it is the new folder before anything was written to it:
+  // only an empty one is removed here.
+  std::error_code ec;
+  if (std::filesystem::is_directory(package_path, ec)) {
+    std::filesystem::remove(package_path, ec);
+  }
+  if (std::filesystem::exists(package_path, ec)) {
+    return;
+  }
+  std::filesystem::rename(folder / std::to_string(number), package_path, ec);
+  if (ec) {
+    REXLOG_ERROR("Content '{}' waits in '{}' and could not be moved back: {} (code {})",
+                 rex::path_to_utf8(package_path), rex::path_to_utf8(folder), ec.message(),
+                 ec.value());
+    return;
+  }
+  REXLOG_WARN("Content '{}' was set aside and is back", rex::path_to_utf8(package_path));
+  RemoveEmptyFolders(folder);
 }
 
 void ContentManager::RestoreContentSetAside(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data) {
   auto global_lock = global_critical_region_.Acquire();
   const auto package_path = ResolvePackagePath(xuid, data);
-  const auto aside_path = ResolveSetAsidePath(xuid, data);
-  // What there is of the new content; nothing was written to it yet.
-  std::error_code ec;
-  std::filesystem::remove_all(package_path, ec);
-  std::filesystem::rename(aside_path, package_path, ec);
-  if (ec) {
-    REXLOG_ERROR("Content '{}' could not be moved back and is in '{}': {} (code {})",
-                 rex::path_to_utf8(package_path), rex::path_to_utf8(aside_path), ec.message(),
-                 ec.value());
-  }
+  set_aside_.erase(package_path);
+  // If it does not come back now, it waits and does when it is next asked for.
+  RecoverContent(package_path);
 }
 
 void ContentManager::DeleteContentSetAside(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data) {
   auto global_lock = global_critical_region_.Acquire();
-  const auto aside_path = ResolveSetAsidePath(xuid, data);
-  std::error_code ec;
-  std::filesystem::remove_all(aside_path, ec);
-  if (ec) {
-    REXLOG_WARN("Replaced content '{}' could not be deleted yet: {} (code {})",
-                rex::path_to_utf8(aside_path), ec.message(), ec.value());
+  const auto package_path = ResolvePackagePath(xuid, data);
+  const auto it = set_aside_.find(package_path);
+  if (it == set_aside_.end()) {
     return;
   }
-  RemoveEmptyFolders(aside_path.parent_path());
+  const auto waiting_path = it->second;
+  const auto folder = ReplacedFolder(package_path, kDeletedDirName);
+  const auto deleted_path = folder / std::to_string(LastNumber(folder) + 1);
+  std::error_code ec;
+  std::filesystem::create_directories(folder, ec);
+  std::filesystem::rename(waiting_path, deleted_path, ec);
+  if (ec) {
+    // It stays among those that wait, and known here: it is not moved back while the title runs.
+    REXLOG_WARN("Replaced content '{}' could not be deleted: {} (code {})",
+                rex::path_to_utf8(waiting_path), ec.message(), ec.value());
+    RemoveEmptyFolders(folder);
+    return;
+  }
+  set_aside_.erase(it);
+  RemoveEmptyFolders(waiting_path.parent_path());
+  // With those that could not be deleted at their time.
+  std::filesystem::remove_all(folder, ec);
+  if (ec) {
+    REXLOG_WARN("Replaced content '{}' could not be deleted yet: {} (code {})",
+                rex::path_to_utf8(folder), ec.message(), ec.value());
+    return;
+  }
+  RemoveEmptyFolders(folder.parent_path());
 }
 
 X_RESULT ContentManager::UnmountContent(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data) {

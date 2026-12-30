@@ -55,6 +55,7 @@ namespace {
 
 constexpr uint32_t kCreateNew = 1;
 constexpr uint32_t kCreateAlways = 2;
+constexpr uint32_t kOpenExisting = 3;
 constexpr uint32_t kTruncateExisting = 5;
 constexpr uint32_t kCreated = 1;
 constexpr uint32_t kOpened = 2;
@@ -101,6 +102,8 @@ class Title {
     return Call(__imp__XamContentClose, {page_ + kName, 0, 0, 0, 0, 0, 0, 0}, 0);
   }
 
+  const fs::path& root() const { return root_; }
+  uint64_t xuid() const { return kernel_state()->user_profile()->xuid(); }
   fs::path parent() const {
     char xuid[17];
     std::snprintf(xuid, sizeof(xuid), "%016llX",
@@ -144,6 +147,15 @@ class Title {
   uint8_t* base_ = nullptr;
   uint32_t page_ = 0;
 };
+
+// The title's save, for the content manager's own calls.
+XCONTENT_AGGREGATE_DATA SaveData() {
+  XCONTENT_AGGREGATE_DATA data{};
+  data.content_type = rex::system::XContentType::kSavedGame;
+  data.set_file_name("save");
+  data.title_id = 0;
+  return data;
+}
 
 void Put(const fs::path& file, const std::string& text) {
   std::ofstream(file, std::ios::binary) << text;
@@ -249,11 +261,8 @@ TEST_CASE("xam content: files the title left open do not keep the old save", "[x
 TEST_CASE("xam content: a save set aside comes back, or is deleted", "[xam][content]") {
   WithOldSave([](Title& title) {
     auto& manager = *kernel_state()->content_manager();
-    const uint64_t xuid = kernel_state()->user_profile()->xuid();
-    XCONTENT_AGGREGATE_DATA data{};
-    data.content_type = rex::system::XContentType::kSavedGame;
-    data.set_file_name("save");
-    data.title_id = 0;
+    const uint64_t xuid = title.xuid();
+    const XCONTENT_AGGREGATE_DATA data = SaveData();
     const fs::path replaced = title.parent() / "Replaced";
 
     // The new one could not be made.
@@ -265,14 +274,78 @@ TEST_CASE("xam content: a save set aside comes back, or is deleted", "[xam][cont
     CHECK(title.listed() == 1);
 
     // One that could not be deleted last time goes with the next.
-    fs::create_directories(replaced / "00000001" / "save");
-    Put(replaced / "00000001" / "save" / "older", "older");
+    fs::create_directories(replaced / "Deleted" / "00000001" / "save" / "1");
+    Put(replaced / "Deleted" / "00000001" / "save" / "1" / "older", "older");
     CHECK(title.Create("save", kCreateAlways) == X_ERROR_SUCCESS);
     CHECK(title.disposition == kCreated);
     CHECK(fs::is_empty(title.save()));
     CHECK_FALSE(fs::exists(replaced));
     CHECK(title.Close("save") == X_ERROR_SUCCESS);
   });
+}
+
+TEST_CASE("xam content: a save that was set aside when the title ended comes back",
+          "[xam][content]") {
+  // The title ends without warning: whoever set the save aside is gone, and with it what it knew.
+  const auto set_aside_and_end = [](const Title& title) {
+    rex::system::xam::ContentManager before(kernel_state(), title.root());
+    REQUIRE(before.SetContentAside(title.xuid(), SaveData()));
+    REQUIRE_FALSE(fs::exists(title.save()));
+  };
+  SECTION("no save is in its place, and the title lists its saves") {
+    WithOldSave([&](Title& title) {
+      set_aside_and_end(title);
+      CHECK(title.listed() == 1);
+      CheckOldSaveIsWhole(title);
+      CHECK_FALSE(fs::exists(title.parent() / "Replaced"));
+    });
+  }
+  SECTION("no save is in its place, and the title opens it") {
+    WithOldSave([&](Title& title) {
+      set_aside_and_end(title);
+      CHECK(title.Create("save", kOpenExisting) == X_ERROR_SUCCESS);
+      CHECK(title.disposition == kOpened);
+      CheckOldSaveIsWhole(title);
+      CHECK(title.Close("save") == X_ERROR_SUCCESS);
+    });
+  }
+  SECTION("the new folder was made, and nothing written to it") {
+    WithOldSave([&](Title& title) {
+      set_aside_and_end(title);
+      fs::create_directories(title.save());
+      CHECK(title.listed() == 1);
+      CheckOldSaveIsWhole(title);
+    });
+  }
+  SECTION("a new save is in its place") {
+    WithOldSave([&](Title& title) {
+      set_aside_and_end(title);
+      fs::create_directories(title.save());
+      Put(title.save() / "one", "new one");
+      const fs::path waiting = title.parent() / "Replaced" / "Waiting" / "00000001" / "save" / "1";
+      const auto old_save_waits = [&] {
+        CHECK(Get(waiting / "one") == "old one");
+        CHECK(Get(waiting / "two") == "old two");
+        CHECK(Get(waiting / "three") == "old three");
+      };
+
+      // It is not put over it.
+      CHECK(title.listed() == 1);
+      CHECK(Get(title.save() / "one") == "new one");
+      CHECK_FALSE(fs::exists(title.save() / "two"));
+      old_save_waits();
+
+      // Nor deleted when the new one is replaced in its turn.
+      CHECK(title.Create("save", kCreateAlways) == X_ERROR_SUCCESS);
+      CHECK(title.disposition == kCreated);
+      CHECK(title.listed() == 1);
+      CHECK(fs::is_empty(title.save()));
+      CHECK(title.Close("save") == X_ERROR_SUCCESS);
+      old_save_waits();
+      CHECK_FALSE(fs::exists(waiting.parent_path() / "2"));
+      CHECK_FALSE(fs::exists(title.parent() / "Replaced" / "Deleted"));
+    });
+  }
 }
 
 #if REX_PLATFORM_WIN32
@@ -321,6 +394,24 @@ TEST_CASE("xam content: a file in use that may be deleted does not keep the old 
   }
 }
 
+TEST_CASE("xam content: a save that could not be moved back comes back later", "[xam][content]") {
+  WithOldSave([](Title& title) {
+    auto& manager = *kernel_state()->content_manager();
+    REQUIRE(manager.SetContentAside(title.xuid(), SaveData()));
+    // The new folder cannot be cleared away.
+    fs::create_directories(title.save());
+    Put(title.save() / "stray", "stray");
+    const HANDLE held = Hold(title.save() / "stray", FILE_SHARE_READ | FILE_SHARE_WRITE);
+    manager.RestoreContentSetAside(title.xuid(), SaveData());
+    CHECK_FALSE(fs::exists(title.save() / "one"));
+
+    ::CloseHandle(held);
+    fs::remove_all(title.save());
+    CHECK(title.listed() == 1);
+    CheckOldSaveIsWhole(title);
+  });
+}
+
 TEST_CASE("xam content: a file in use for a moment does not keep the old save", "[xam][content]") {
   WithOldSave([](Title& title) {
     const HANDLE held = Hold(title.save() / "two", FILE_SHARE_READ | FILE_SHARE_WRITE);
@@ -346,42 +437,41 @@ TEST_CASE("xam content: a file in use for a moment does not keep the old save", 
 
 TEST_CASE("xam content: a save that can never be moved is replaced all the same",
           "[xam][content]") {
-  SECTION("something is in the way") {
-    // Stands in for saves on another drive where there is none: the move fails each time, though
-    // for another reason, and deleting works.
-    WithOldSave([](Title& title) {
-      Put(title.parent() / "Replaced", "not a folder");
-      CHECK(title.Create("save", kCreateAlways) == X_ERROR_SUCCESS);
-      CHECK(title.disposition == kCreated);
-      CHECK(fs::is_empty(title.save()));
-      CHECK(title.Close("save") == X_ERROR_SUCCESS);
-      CHECK(Get(title.parent() / "Replaced") == "not a folder");
-    });
-  }
-  SECTION("the saves are on another drive") {
-    const char* other_drive = std::getenv("REX_TEST_OTHER_DRIVE");
-    if (!other_drive) {
-      SKIP("needs REX_TEST_OTHER_DRIVE, a folder on another drive than the temp folder");
-    }
-    WithOldSave([other_drive](Title& title) {
-      const fs::path type = title.save().parent_path();
-      const fs::path other = fs::path(other_drive) / "rexglue_content_create_other_drive";
-      fs::copy(type, other, fs::copy_options::recursive);
-      fs::remove_all(type);
-      fs::create_directory_symlink(other, type);
-      CheckOldSaveIsWhole(title);
-      std::error_code ec;
-      fs::rename(title.save(), title.parent() / "moved", ec);
-      CHECK(ec);
+  // Stands in for saves on another drive where there is none: the move fails each time, though for
+  // another reason, and deleting works.
+  WithOldSave([](Title& title) {
+    Put(title.parent() / "Replaced", "not a folder");
+    CHECK(title.Create("save", kCreateAlways) == X_ERROR_SUCCESS);
+    CHECK(title.disposition == kCreated);
+    CHECK(fs::is_empty(title.save()));
+    CHECK(title.Close("save") == X_ERROR_SUCCESS);
+    CHECK(Get(title.parent() / "Replaced") == "not a folder");
+  });
+}
 
-      CHECK(title.Create("save", kCreateAlways) == X_ERROR_SUCCESS);
-      CHECK(title.disposition == kCreated);
-      CHECK(fs::is_empty(title.save()));
-      CHECK(title.Close("save") == X_ERROR_SUCCESS);
-      fs::remove(type);
-      fs::remove_all(other);
-    });
+TEST_CASE("xam content: a save on another drive is replaced all the same", "[xam][content]") {
+  const char* other_drive = std::getenv("REX_TEST_OTHER_DRIVE");
+  if (!other_drive) {
+    SKIP("needs REX_TEST_OTHER_DRIVE, a folder on another drive than the temp folder");
   }
+  WithOldSave([other_drive](Title& title) {
+    const fs::path type = title.save().parent_path();
+    const fs::path other = fs::path(other_drive) / "rexglue_content_create_other_drive";
+    fs::copy(type, other, fs::copy_options::recursive);
+    fs::remove_all(type);
+    fs::create_directory_symlink(other, type);
+    CheckOldSaveIsWhole(title);
+    std::error_code ec;
+    fs::rename(title.save(), title.parent() / "moved", ec);
+    CHECK(ec);
+
+    CHECK(title.Create("save", kCreateAlways) == X_ERROR_SUCCESS);
+    CHECK(title.disposition == kCreated);
+    CHECK(fs::is_empty(title.save()));
+    CHECK(title.Close("save") == X_ERROR_SUCCESS);
+    fs::remove(type);
+    fs::remove_all(other);
+  });
 }
 
 TEST_CASE("xam content: whether a save is open is asked under the lock", "[xam][content]") {

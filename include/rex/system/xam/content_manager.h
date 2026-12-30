@@ -11,6 +11,8 @@
 
 #pragma once
 
+#include <filesystem>
+#include <map>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -199,7 +201,8 @@ class ContentManager {
   std::filesystem::path ResolvePackageRoot(uint64_t xuid, XContentType content_type,
                                            uint32_t title_id = -1);
   std::filesystem::path ResolvePackagePath(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data);
-  std::filesystem::path ResolveSetAsidePath(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data);
+  // Moves content back that waits to be replaced or moved back, if none is in its place.
+  void RecoverContent(const std::filesystem::path& package_path);
   std::filesystem::path ResolvePackageHeaderPath(const std::string_view file_name, uint64_t xuid,
                                                  uint32_t title_id,
                                                  XContentType content_type) const;
@@ -217,6 +220,9 @@ class ContentManager {
   rex::thread::global_critical_region global_critical_region_;
   std::unordered_map<string::string_key_case, ContentPackage*, string::string_key_case::Hash>
       open_packages_;
+
+  // Content that is being replaced, by its place, and where it waits.
+  std::map<std::filesystem::path, std::filesystem::path> set_aside_;
 };
 
 }  // namespace xam
