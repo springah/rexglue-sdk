@@ -412,6 +412,14 @@ std::filesystem::path ContentManager::ResolveSetAsidePath(uint64_t xuid,
          package_path.filename();
 }
 
+// Removes `folder` and those above it, up to the one for replaced content, while they are empty.
+static void RemoveEmptyFolders(std::filesystem::path folder) {
+  std::error_code ec;
+  while (std::filesystem::remove(folder, ec) && folder.filename() != kReplacedContentDirName) {
+    folder = folder.parent_path();
+  }
+}
+
 bool ContentManager::SetContentAside(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data) {
   auto global_lock = global_critical_region_.Acquire();
   const auto package_path = ResolvePackagePath(xuid, data);
@@ -426,6 +434,7 @@ bool ContentManager::SetContentAside(uint64_t xuid, const XCONTENT_AGGREGATE_DAT
   if (ec) {
     REXLOG_WARN("Content '{}' cannot be moved: {} (code {})", rex::path_to_utf8(package_path),
                 ec.message(), ec.value());
+    RemoveEmptyFolders(aside_path.parent_path());
     return false;
   }
   return true;
@@ -456,9 +465,7 @@ void ContentManager::DeleteContentSetAside(uint64_t xuid, const XCONTENT_AGGREGA
                 rex::path_to_utf8(aside_path), ec.message(), ec.value());
     return;
   }
-  // The folders above it, if they are empty now.
-  std::filesystem::remove(aside_path.parent_path(), ec);
-  std::filesystem::remove(aside_path.parent_path().parent_path(), ec);
+  RemoveEmptyFolders(aside_path.parent_path());
 }
 
 X_RESULT ContentManager::UnmountContent(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data) {
@@ -557,6 +564,7 @@ ContentPackage* ContentManager::DetachPackage(
 }
 
 bool ContentManager::IsContentOpen(const XCONTENT_AGGREGATE_DATA& data) const {
+  const auto global_lock = rex::thread::global_critical_region::AcquireDirect();
   return std::any_of(open_packages_.cbegin(), open_packages_.cend(), [&data](const auto& content) {
     return data == content.second->GetPackageContentData();
   });

@@ -4,6 +4,8 @@
  */
 
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -12,6 +14,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <thread>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -28,6 +31,7 @@
 #include <rex/system/xfile.h>
 #include <rex/system/xmemory.h>
 #include <rex/system/xthread.h>
+#include <rex/thread/mutex.h>
 
 #if REX_PLATFORM_WIN32
 #include <windows.h>
@@ -275,6 +279,7 @@ TEST_CASE("xam content: a save with a file in use is not lost, and can be saved 
         CHECK(title.Create("save", flags) == X_ERROR_SUCCESS);
         CHECK(title.disposition == kOpened);
         CheckOldSaveIsWhole(title);
+        CHECK_FALSE(fs::exists(title.parent() / "Replaced"));
         // The title can write its new save.
         Put(title.save() / "two", "new two");
         CHECK(Get(title.save() / "two") == "new two");
@@ -292,6 +297,25 @@ TEST_CASE("xam content: a save with a file in use is not lost, and can be saved 
   }
 }
 #endif
+
+TEST_CASE("xam content: whether a save is open is asked under the lock", "[xam][content]") {
+  WithOldSave([](Title&) {
+    std::atomic<bool> answered = false;
+    std::thread asks;
+    {
+      const auto lock = rex::thread::global_critical_region::AcquireDirect();
+      asks = std::thread([&] {
+        XCONTENT_AGGREGATE_DATA data{};
+        kernel_state()->content_manager()->IsContentOpen(data);
+        answered = true;
+      });
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      CHECK_FALSE(answered);
+    }
+    asks.join();
+    CHECK(answered);
+  });
+}
 
 TEST_CASE("xam content: a save that is open under another name is left alone", "[xam][content]") {
   WithOldSave([](Title& title) {
