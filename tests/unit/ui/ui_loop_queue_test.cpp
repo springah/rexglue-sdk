@@ -54,7 +54,9 @@ TEST_CASE("ui loop queue: a function that queues itself again gets one run a tur
   bool again = true;
   std::function<void()> tick = [&] {
     ++ran;
-    if (again) {
+    // The limit is for a loop that runs until the queue is empty: the test
+    // then fails by its count instead of never ending.
+    if (again && ran < 100) {
       context.CallInUIThreadDeferred(tick);
     }
   };

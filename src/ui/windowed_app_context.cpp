@@ -185,9 +185,12 @@ void WindowedAppContext::ExecuteQueuedFunctionsFromUILoop() {
   for (size_t left = pending_functions_.size(); left != 0 && !pending_functions_.empty(); --left) {
     std::function<void()> function = std::move(pending_functions_.front());
     pending_functions_.pop_front();
-    // Unlocked for the call, as in ExecutePendingFunctionsFromUIThread.
+    // Unlocked for the call, as in ExecutePendingFunctionsFromUIThread, and
+    // for the end of the function too: what it holds may queue a function when
+    // it is destroyed.
     pending_functions_lock.unlock();
     function();
+    function = nullptr;
     pending_functions_lock.lock();
   }
 }
