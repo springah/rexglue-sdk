@@ -75,6 +75,10 @@ class WindowedAppContext {
   // as in the case of waiting for a pending async CallInUIThreadDeferred
   // described above - the wait may be done inside a CallInUIThreadSynchronous
   // function safely).
+  // Runs until the queue is empty, the functions that are queued meanwhile
+  // included: this is the call to make before destroying what queued functions
+  // refer to. It is not what the platform's loop calls when it is woken for
+  // pending functions - see ExecuteQueuedFunctionsFromUILoop.
   void ExecutePendingFunctionsFromUIThread() { ExecutePendingFunctionsFromUIThread(false); }
 
   // If on the target platform, the program itself is supposed to run the UI
@@ -146,6 +150,18 @@ class WindowedAppContext {
   // mutually exclusive with PlatformQuitFromUIThread - if this matters, the
   // platform implementation itself should be resolving this case).
   virtual void PlatformQuitFromUIThread() = 0;
+
+  // For the platform's loop, when it has been woken for pending functions
+  // (NotifyUILoopOfPendingFunctions): runs the functions that are in the queue
+  // at the time of the call, then returns, so that the loop gets back to the
+  // window's events. A function that is queued meanwhile - by one of those, or
+  // by another thread - waits for its own turn of the loop: every
+  // CallInUIThreadDeferred asks for one. Were the loop to run until the queue
+  // is empty instead, a caller that queues a function each time the previous
+  // one has started (a frame tick, say, that takes as long as the time between
+  // two ticks) would keep the loop in here for good: the window would stop
+  // answering, and the notifications would pile up unread.
+  void ExecuteQueuedFunctionsFromUILoop();
 
   std::thread::id ui_thread_id_;
 

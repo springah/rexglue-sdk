@@ -103,7 +103,9 @@ int SDLWindowedAppContext::RunMainMessageLoop() {
 
 void SDLWindowedAppContext::ProcessEvent(SDL_Event& event) {
   if (event.type == wakeup_event_type_) {
-    ExecutePendingFunctionsFromUIThread();
+    // Only what is queued now: each later one has a wake-up event of its own
+    // behind the window's events that are already waiting.
+    ExecuteQueuedFunctionsFromUILoop();
     return;
   }
   if (event.type == paint_event_type_) {

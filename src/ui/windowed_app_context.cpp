@@ -174,5 +174,23 @@ void WindowedAppContext::ExecutePendingFunctionsFromUIThread(bool is_final) {
   }
 }
 
+void WindowedAppContext::ExecuteQueuedFunctionsFromUILoop() {
+  assert_true(IsInUIThread());
+  std::unique_lock<std::mutex> pending_functions_lock(pending_functions_mutex_);
+  // As many as are queued now, and no more: what is queued while these run has
+  // asked for a turn of the loop of its own. The count is taken once, not the
+  // queue itself, so that a function which runs pending functions itself (a
+  // dialog with its own message loop, a quit) still finds the rest of them; it
+  // may then have taken some of these, hence the check for an empty queue.
+  for (size_t left = pending_functions_.size(); left != 0 && !pending_functions_.empty(); --left) {
+    std::function<void()> function = std::move(pending_functions_.front());
+    pending_functions_.pop_front();
+    // Unlocked for the call, as in ExecutePendingFunctionsFromUIThread.
+    pending_functions_lock.unlock();
+    function();
+    pending_functions_lock.lock();
+  }
+}
+
 }  // namespace ui
 }  // namespace rex

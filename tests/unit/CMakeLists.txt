@@ -114,6 +114,21 @@ catch_discover_tests(process_exit_tests
         TIMEOUT 120
 )
 
+# The queue of functions for the UI thread: one turn of the platform's loop runs
+# what was queued at its start. A program of its own, with a loop that is made up:
+# it opens no window.
+add_executable(ui_loop_queue_tests ui/ui_loop_queue_test.cpp
+    ${PROJECT_SOURCE_DIR}/src/ui/windowed_app_context.cpp)
+target_include_directories(ui_loop_queue_tests PRIVATE ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(ui_loop_queue_tests PRIVATE rexcore SDL3::SDL3 Catch2::Catch2WithMain
+    $<$<BOOL:${WIN32}>:ws2_32>)
+catch_discover_tests(ui_loop_queue_tests
+    TEST_PREFIX "unit."
+    PROPERTIES
+        LABELS "unit"
+        TIMEOUT 60
+)
+
 # How the SDL3 entry point ends an app. A program of its own: the test takes in
 # windowed_app_main_sdl.cpp whole, with a message loop that is made up, and starts
 # itself again as the app. It opens no window.

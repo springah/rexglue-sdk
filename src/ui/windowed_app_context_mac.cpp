@@ -52,8 +52,10 @@ int MacWindowedAppContext::RunMainLoop() {
 
 void MacWindowedAppContext::DispatchEvent(const SDL_Event& event) {
   if (event.type == kPendingFunctionsEvent) {
+    // The flag is cleared first: a function queued from here on asks for a
+    // new event, and that event runs it.
     pending_functions_event_queued_ = false;
-    ExecutePendingFunctionsFromUIThread();
+    ExecuteQueuedFunctionsFromUILoop();
     return;
   }
 
