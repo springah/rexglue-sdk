@@ -130,6 +130,23 @@ catch_discover_tests(ui_loop_queue_tests
         TIMEOUT 60
 )
 
+# The SDL3 loop itself, on SDL's offscreen video driver: it opens no window. Not for
+# macOS, whose loop is another one (windowed_app_context_mac.cpp) and is not tested.
+if(NOT APPLE)
+    add_executable(sdl_ui_loop_tests ui/sdl_ui_loop_test.cpp
+        ${PROJECT_SOURCE_DIR}/src/ui/windowed_app_context.cpp
+        ${PROJECT_SOURCE_DIR}/src/ui/windowed_app_context_sdl.cpp)
+    target_include_directories(sdl_ui_loop_tests PRIVATE ${PROJECT_SOURCE_DIR}/include)
+    target_link_libraries(sdl_ui_loop_tests PRIVATE rexcore SDL3::SDL3
+        Catch2::Catch2WithMain $<$<BOOL:${WIN32}>:ws2_32>)
+    catch_discover_tests(sdl_ui_loop_tests
+        TEST_PREFIX "unit."
+        PROPERTIES
+            LABELS "unit"
+            TIMEOUT 60
+    )
+endif()
+
 # How the SDL3 entry point ends an app. A program of its own: the test takes in
 # windowed_app_main_sdl.cpp whole, with a message loop that is made up, and starts
 # itself again as the app. It opens no window.
