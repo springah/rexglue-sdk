@@ -10,12 +10,15 @@
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
+#include <memory>
 #include <string>
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <SDL3/SDL.h>
+#include <spdlog/sinks/callback_sink.h>
 
+#include <rex/logging.h>
 #include <rex/ui/window_sdl.h>
 #include <rex/ui/windowed_app_context_sdl.h>
 
@@ -74,4 +77,32 @@ TEST_CASE("sdl ui loop: events are read between two runs of a function that queu
   CHECK(all_taken);
   CHECK(ran == 5);
   CHECK(found_unread == 0);
+}
+
+TEST_CASE("sdl ui loop: a wake-up that SDL refuses is logged once, and its function still runs",
+          "[ui]") {
+  std::string ran;
+  rex::ui::SDLWindowedAppContext context;
+  REQUIRE(InitializeWithoutDisplay(context));
+  rex::InitLogging();
+  int lines = 0;
+  const auto sink = std::make_shared<spdlog::sinks::callback_sink_st>(
+      [&lines](const spdlog::details::log_msg& message) {
+        const std::string text(message.payload.data(), message.payload.size());
+        lines += text.find("SDL took no wake-up event") != std::string::npos;
+      });
+  rex::AddSink(sink);
+
+  SDL_SetEventFilter([](void*, SDL_Event*) { return false; }, nullptr);
+  CHECK(context.CallInUIThreadDeferred([&ran] { ran += "a"; }));
+  CHECK(context.CallInUIThreadDeferred([&ran] { ran += "b"; }));
+  SDL_SetEventFilter(nullptr, nullptr);
+  CHECK(lines == 1);
+
+  // The next one that gets through takes the others along.
+  context.RequestDeferredQuit();
+  CHECK(context.RunMainMessageLoop() == EXIT_SUCCESS);
+  CHECK(ran == "ab");
+  CHECK(lines == 1);
+  rex::RemoveSink(sink);
 }

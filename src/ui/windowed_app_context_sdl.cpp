@@ -11,6 +11,7 @@
 
 #include <rex/ui/windowed_app_context_sdl.h>
 
+#include <atomic>
 #include <cstdlib>
 
 #include <SDL3/SDL.h>
@@ -80,7 +81,21 @@ void SDLWindowedAppContext::NotifyUILoopOfPendingFunctions() {
   // SDL_PushEvent is thread-safe by SDL contract.
   SDL_Event event{};
   event.type = wakeup_event_type_;
-  SDL_PushEvent(&event);
+  if (SDL_PushEvent(&event)) {
+    return;
+  }
+  // Once only: if SDL's queue is full every call fails until the loop reads it,
+  // and a log sink that queues a function would come back here.
+  static std::atomic<bool> logged{false};
+  if (logged.exchange(true)) {
+    return;
+  }
+  // SDL leaves no error text when an event filter refused the event.
+  const char* error = SDL_GetError();
+  REXLOG_WARN(
+      "SDL took no wake-up event for the UI loop ({}): what is queued for the UI thread waits "
+      "until something else wakes the loop. Not logged again in this run",
+      *error ? error : "refused by an event filter");
 }
 
 void SDLWindowedAppContext::PlatformQuitFromUIThread() {
