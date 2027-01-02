@@ -45,11 +45,12 @@ int main(int argc, char** argv) {
     bool initialized = app->OnInitialize();
     if (initialized) {
       result = app_context.RunMainLoop();
-      // RunMainLoop returned because SDL_EVENT_QUIT fired (e.g. Cmd+Q) without
-      // going through OnClosing. OnClosing already hard-exits when the window X
-      // button is used, so reaching here means we need to mirror that path:
-      // graceful runtime teardown deadlocks on straggler kernel threads, so
-      // hard-exit immediately and let the OS reclaim resources.
+      // RunMainLoop returned because the context has quit: by SDL_EVENT_QUIT
+      // (Cmd+Q) or the window's close button, which MacWindow answers with
+      // QuitFromUIThread. Neither goes through the window's OnClosing here, so
+      // the hard exit an app has there has not happened: graceful runtime
+      // teardown deadlocks on straggler kernel threads, so hard-exit
+      // immediately and let the OS reclaim resources.
       rex::FlushLogging();
       std::_Exit(result);
     }
