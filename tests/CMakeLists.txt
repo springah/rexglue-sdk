@@ -2,15 +2,10 @@
 # Test infrastructure for PPC instruction validation and unit tests
 
 # Unit tests for core components.
-# GATED OFF by default: unit_tests links rexcodegen and, even after dropping the
-# direct rexcore link + COMPILE_ONLY-ing rexcore in rexcodegen (so rexcore's
-# objects are NOT in unit_tests' own link line), a 2nd copy of rexcore's logging
-# cvars still reaches the exe via a linked static lib -> static-init
-# double-registration, whose [error] output corrupts Catch2's build-time test
-# discovery (JSON parse). Pinning the exact lib needs nm/ldd on a local Linux
-# build. ppc_tests is unaffected (it doesn't link rexcodegen). Re-enable once
-# resolved with -DREXGLUE_BUILD_UNIT_TESTS=ON.
-option(REXGLUE_BUILD_UNIT_TESTS "Build core unit_tests (known rexcore double-link; see comment)" OFF)
+# unit_tests must take rexcore from rexruntime only. With a second copy of its own,
+# on Linux rexcore's cvars are registered twice, and the [error] lines about it spoil
+# the list of tests Catch2 reads while building, so the build stops.
+option(REXGLUE_BUILD_UNIT_TESTS "Build core unit_tests" ON)
 if(REXGLUE_BUILD_UNIT_TESTS)
     add_subdirectory(unit)
 endif()
