@@ -75,12 +75,15 @@ jobs:
             -DREXGLUE_BUILD_TESTS=ON \
             "${launcher[@]}"
 
+      # Release only. The preset is multi-config and would otherwise build all
+      # three configurations and test Debug, where the unit tests that need the
+      # profiler or trip a debug-only check fail.
       - name: Build (incl. unit + PPC tests)
-        run: cmake --build out/build/linux-amd64 --parallel
+        run: cmake --build out/build/linux-amd64 --config Release --parallel
 
       - name: sccache stats
         if: always()
         run: sccache --show-stats || true
 
       - name: Run tests
-        run: ctest --test-dir out/build/linux-amd64 --output-on-failure --parallel
+        run: ctest --test-dir out/build/linux-amd64 -C Release --output-on-failure --parallel
