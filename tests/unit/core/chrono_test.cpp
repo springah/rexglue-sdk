@@ -30,6 +30,7 @@ static constexpr uint64_t kFtY2k = 125911584000000000;        // 2000-01-01
 static constexpr uint64_t kFtLeapDay = 125962560000000000;    // 2000-02-29
 static constexpr uint64_t kFtSubDay = 132538032123450000;     // 2020-12-30 12:00:12.345
 static constexpr uint64_t kFt2021 = 132539328000000000;       // 2021-01-01
+static constexpr uint64_t kFt2300 = 220582656000000000;       // 2300-01-01
 
 // =============================================================================
 // Section 1: Epoch Constant Validation
@@ -217,6 +218,19 @@ TEST_CASE("calendar decomposition: 2021-01-01", "[chrono]") {
   CHECK(tf.milliseconds == 0);
 }
 
+// Past 2262, where a count of nanoseconds in 64 bits ends.
+TEST_CASE("calendar decomposition: 2300-01-01", "[chrono]") {
+  auto tf = decompose(kFt2300);
+  CHECK(tf.year == 2300);
+  CHECK(tf.month == 1);
+  CHECK(tf.day == 1);
+  CHECK(tf.weekday == 1);  // Monday
+  CHECK(tf.hours == 0);
+  CHECK(tf.minutes == 0);
+  CHECK(tf.seconds == 0);
+  CHECK(tf.milliseconds == 0);
+}
+
 // =============================================================================
 // Section 5: Calendar Recomposition (mirrors RtlTimeFieldsToTime)
 // =============================================================================
@@ -228,7 +242,7 @@ static uint64_t recompose(int y, unsigned m, unsigned d, int hour, int min, int 
   if (!ymd.ok())
     return 0;
   auto dp = static_cast<std::chrono::sys_days>(ymd);
-  std::chrono::system_clock::time_point time = dp;
+  WinSystemClock::sys_time_point time = dp;
   time += std::chrono::hours{hour};
   time += std::chrono::minutes{min};
   time += std::chrono::seconds{sec};
@@ -243,6 +257,7 @@ TEST_CASE("calendar recomposition: known dates produce correct FILETIMEs", "[chr
   CHECK(recompose(2000, 2, 29, 0, 0, 0, 0) == kFtLeapDay);
   CHECK(recompose(2020, 12, 30, 12, 0, 12, 345) == kFtSubDay);
   CHECK(recompose(2021, 1, 1, 0, 0, 0, 0) == kFt2021);
+  CHECK(recompose(2300, 1, 1, 0, 0, 0, 0) == kFt2300);
 }
 
 TEST_CASE("calendar recomposition: decompose then recompose round-trips", "[chrono]") {

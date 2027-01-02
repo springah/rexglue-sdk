@@ -43,6 +43,10 @@ struct NtSystemClock {
   using period = hundrednano;
   using duration = hundrednanoseconds;
   using time_point = std::chrono::time_point<NtSystemClock<domain_>>;
+  // System time in NT's own steps of 100 ns. Not system_clock::time_point: with
+  // libstdc++ that counts nanoseconds and only reaches from 1677 to 2262, so the NT
+  // epoch (1601) would overflow.
+  using sys_time_point = std::chrono::sys_time<duration>;
   // This really depends on the context the clock is used in:
   // static constexpr bool is_steady = false;
 
@@ -72,23 +76,18 @@ struct NtSystemClock {
 
   // To convert XSystemClock to sys, do clock_cast<WinSystemTime>(tp) first
   // Only available for Host domain (Guest time must be converted via clock_cast)
-  static constexpr std::chrono::system_clock::time_point to_sys(const time_point& tp)
+  static constexpr sys_time_point to_sys(const time_point& tp)
     requires(domain_ == Domain::Host)
   {
-    using sys_duration = std::chrono::system_clock::duration;
-    using sys_time = std::chrono::system_clock::time_point;
-
     auto dp = tp;
     dp += unix_epoch_delta();
-    auto cdp = std::chrono::time_point_cast<sys_duration>(dp);
-    return sys_time{cdp.time_since_epoch()};
+    return sys_time_point{dp.time_since_epoch()};
   }
 
-  static constexpr time_point from_sys(const std::chrono::system_clock::time_point& tp)
+  static constexpr time_point from_sys(const sys_time_point& tp)
     requires(domain_ == Domain::Host)
   {
-    auto ctp = std::chrono::time_point_cast<duration>(tp);
-    auto dp = time_point{ctp.time_since_epoch()};
+    auto dp = time_point{tp.time_since_epoch()};
     dp -= unix_epoch_delta();
     return dp;
   }
