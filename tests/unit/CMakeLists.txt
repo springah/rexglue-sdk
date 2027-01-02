@@ -115,10 +115,11 @@ catch_discover_tests(process_exit_tests
 )
 
 # The queue of functions for the UI thread: one turn of the platform's loop runs
-# what was queued at its start. A program of its own, with a loop that is made up:
-# it opens no window.
-add_executable(ui_loop_queue_tests ui/ui_loop_queue_test.cpp
-    ${PROJECT_SOURCE_DIR}/src/ui/windowed_app_context.cpp)
+# what was queued at its start; and UiTicker, which asks for one tick at a time.
+# A program of its own, with a loop that is made up: it opens no window.
+add_executable(ui_loop_queue_tests ui/ui_loop_queue_test.cpp ui/ui_ticker_test.cpp
+    ${PROJECT_SOURCE_DIR}/src/ui/windowed_app_context.cpp
+    ${PROJECT_SOURCE_DIR}/src/ui/ui_ticker.cpp)
 target_include_directories(ui_loop_queue_tests PRIVATE ${PROJECT_SOURCE_DIR}/include)
 target_link_libraries(ui_loop_queue_tests PRIVATE rexcore SDL3::SDL3 Catch2::Catch2WithMain
     $<$<BOOL:${WIN32}>:ws2_32>)

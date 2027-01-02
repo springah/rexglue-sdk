@@ -13,6 +13,7 @@ set(REXUI_CORE_SOURCES
     presenter.cpp
     renderdoc_api.cpp
     sdl_virtual_key.cpp
+    ui_ticker.cpp
     window.cpp
     windowed_app.cpp
     windowed_app_context.cpp
