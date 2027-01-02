@@ -209,28 +209,36 @@ TEST_CASE("ui loop queue: the context ends although a function keeps queuing its
 
 // The shape of the fault as an app has it: another thread queues a tick
 // whenever none is queued, the tick gives that up at its start, and it takes
-// longer than the other thread waits.
+// longer than the other thread waits. How much longer is not left to the clock:
+// each tick lasts until the next one is queued, or refused. So the queue is
+// never found empty before the quit refuses, however busy the machine is.
 TEST_CASE("ui loop queue: a quit ends although another thread keeps queuing a tick", "[ui]") {
   using namespace std::chrono_literals;
   LoopContext context;
   std::atomic<bool> queued{false};
-  std::atomic<bool> stop{false};
+  std::atomic<bool> poster_ended{false};
+  std::atomic<int> asked{0};
   std::atomic<int> ticks{0};
   const std::function<void()> tick = [&] {
+    const int this_one = ++ticks;
     queued = false;
-    ++ticks;
-    std::this_thread::sleep_for(3ms);
+    while (asked <= this_one && !poster_ended) {
+      std::this_thread::yield();
+    }
   };
   std::thread poster([&] {
     // The limit is for a quit that never ends: the test then fails by its count.
-    while (!stop && ticks < 400) {
-      if (!queued.exchange(true) && !context.CallInUIThreadDeferred(tick)) {
-        break;
+    while (ticks < 400) {
+      if (!queued.exchange(true)) {
+        const bool taken = context.CallInUIThreadDeferred(tick);
+        ++asked;
+        if (!taken) {
+          break;
+        }
       }
-      // No sleep: the next tick is to be queued well before the running one
-      // returns, whatever the system's shortest sleep is.
       std::this_thread::yield();
     }
+    poster_ended = true;
   });
   while (context.wake_ups == 0) {
     std::this_thread::sleep_for(1ms);
@@ -238,8 +246,9 @@ TEST_CASE("ui loop queue: a quit ends although another thread keeps queuing a ti
 
   context.QuitFromUIThread();
   const int ticks_at_quit = ticks;
-  stop = true;
+  // It ends by itself: it is refused, as the quit takes no more functions.
   poster.join();
+  CHECK(ticks_at_quit >= 2);
   CHECK(ticks_at_quit < 100);
   CHECK_FALSE(context.CallInUIThreadDeferred([] {}));
 }

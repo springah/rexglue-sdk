@@ -141,29 +141,38 @@ TEST_CASE("ui ticker: while a tick runs no other is asked for", "[ui]") {
     release = true;
   });
 
-  REQUIRE(TurnUntil(context, [&ticks] { return ticks >= 1; }));
+  // Not REQUIRE: the watcher has to be joined whatever comes out.
+  CHECK(TurnUntil(context, [&ticks] { return ticks >= 1; }));
   watcher.join();
   ticker.Stop();
   CHECK(asked_while_running == 1);
 }
 
-// The close that hung: a quit, or a flush before something is destroyed, runs
-// the queue until it is empty. With a tick that is asked for again as soon as
-// the last one has started, and that takes longer than the time between two,
-// the queue never is.
+// A flush before something is destroyed runs the queue until it is empty. With a
+// tick that is asked for again as soon as the last one has started, and that
+// takes longer than the time between two, the queue never is.
+//
+// How slow a tick is: it lasts until the next one is asked for, which a ticker
+// that keeps the rule never does, or else 100 ms. That is the time a ticker that
+// breaks the rule has to show it, with waits of 1 and 2 ms: six steps of a
+// system timer of 15.6 ms. One such tick is enough for the test to fail.
 TEST_CASE("ui ticker: a flush of the queue ends although every tick is slow", "[ui]") {
   LoopContext context;
   std::atomic<int> ticks{0};
+  std::atomic<int> asked_while_running{0};
   rex::ui::UiTicker ticker;
   REQUIRE(ticker.Start(
       context,
       [&] {
+        const int this_one = ++ticks;
+        if (WaitUntil([&] { return context.wake_ups > this_one; }, 100ms)) {
+          ++asked_while_running;
+        }
         // The limit is for a ticker that breaks the rule: the flush then ends
-        // by this and the test fails by its count, instead of never ending.
-        if (++ticks >= 300) {
+        // by this and the test fails by its counts, instead of never ending.
+        if (this_one >= 50) {
           ticker.Stop();
         }
-        std::this_thread::sleep_for(8ms);
       },
       1ms, 2ms));
   REQUIRE(WaitUntil([&context] { return context.wake_ups >= 1; }));
@@ -171,6 +180,9 @@ TEST_CASE("ui ticker: a flush of the queue ends although every tick is slow", "[
   context.ExecutePendingFunctionsFromUIThread();
   const int ticks_in_flush = ticks;
   ticker.Stop();
+  CHECK(asked_while_running == 0);
+  // One; a few on a machine so busy that this thread is held off for the whole
+  // rest of 2 ms between the end of a tick and the look at the queue.
   CHECK(ticks_in_flush >= 1);
   CHECK(ticks_in_flush < 10);
 }
