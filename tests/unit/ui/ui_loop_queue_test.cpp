@@ -192,8 +192,11 @@ TEST_CASE("ui loop queue: a quit still runs what its functions queue", "[ui]") {
 TEST_CASE("ui loop queue: the context ends although a function keeps queuing itself", "[ui]") {
   int ran = 0;
   {
+    // Before the context: the context runs the queued copies as it ends, and
+    // each of them copies this one.
+    std::function<void()> tick;
     LoopContext context;
-    std::function<void()> tick = [&] {
+    tick = [&] {
       ++ran;
       if (ran < 1000) {
         context.CallInUIThreadDeferred(tick);

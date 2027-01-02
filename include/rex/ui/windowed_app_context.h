@@ -100,9 +100,11 @@ class WindowedAppContext {
   // executed, but only a limited number of times over: a caller that keeps
   // queuing, such as a frame tick that is queued again each time it has
   // started, is refused after that (CallInUIThreadDeferred returns false), so
-  // that the quit always ends. This must not destroy the context or the app directly - the
-  // actual app shutdown will be initiated at some point outside the scope of
-  // app's callbacks. May call virtual functions - invoke
+  // that such a caller cannot keep the quit from ending. (A queued function
+  // that never returns still can, and so can one that itself calls
+  // ExecutePendingFunctionsFromUIThread while such a caller keeps queuing.) This must not destroy
+  // the context or the app directly - the actual app shutdown will be initiated at some point
+  // outside the scope of app's callbacks. May call virtual functions - invoke
   // ExecutePendingFunctionsFromUIThread(true) in the destructor instead, and
   // use the platform-specific destructor to invoke the needed
   // PlatformQuitFromUIThread logic (it should be safe, in case of destruction,

@@ -165,10 +165,18 @@ void WindowedAppContext::ExecutePendingFunctionsFromUIThread(bool is_final) {
     if (is_final && left_in_round == 0 && pending_functions_accepted_) {
       if (refills_left == 0) {
         pending_functions_accepted_ = false;
+        const size_t still_to_run = pending_functions_.size();
+        // The line is written unlocked: a log sink of the app may itself want
+        // to queue a function, or to run the queued ones.
+        pending_functions_lock.unlock();
         REXLOG_WARN(
             "The queue of functions for the UI thread was filled again {} times while the app "
             "was quitting: new ones are refused from here, {} still to run",
-            kFinalRefills, pending_functions_.size());
+            kFinalRefills, still_to_run);
+        pending_functions_lock.lock();
+        if (pending_functions_.empty()) {
+          break;
+        }
       } else {
         --refills_left;
         left_in_round = pending_functions_.size();
