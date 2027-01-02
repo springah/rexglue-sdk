@@ -27,10 +27,13 @@ class WindowedAppContext;
 // A tick asked for while one still runs stands in the queue when that one
 // returns, so where a tick takes as long as the time between two of them (a
 // display the driver makes every present wait for, a slow or busy machine)
-// the queue is never empty. A flush of the queue (QuitFromUIThread,
-// ExecutePendingFunctionsFromUIThread) then never ends, and before the loop's
-// turn was limited to what was queued at its start the window took no input
-// at all.
+// the queue is never empty. ExecutePendingFunctionsFromUIThread, which runs
+// the queue until it is empty, then never ends; a quit is held up until its
+// limit; and before the loop's turn was limited to what was queued at its
+// start the window took no input at all.
+//
+// The rule is each ticker's own: two tickers on one context, both slower than
+// their period, can still keep the queue from ever being empty.
 //
 // Start and Stop are to be called from one thread at a time, normally the UI
 // thread. The context must outlive the ticker, or Stop must have been called
@@ -51,7 +54,10 @@ class UiTicker {
              std::chrono::milliseconds period = std::chrono::milliseconds(16),
              std::chrono::milliseconds rest = std::chrono::milliseconds(4));
 
-  // Ends the ticks. May be called from inside the tick.
+  // Ends the ticks. May be called from inside the tick. Not to be called from
+  // a place where the platform's event queue is locked against new events (an
+  // SDL event watch or filter): the ticker's thread may be waking the loop
+  // just then, and Stop waits for that thread.
   // - From the UI thread: no tick is called after this returns, not even one
   //   that was asked for already.
   // - From another thread: no new tick begins, but one that is running on the

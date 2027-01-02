@@ -111,8 +111,9 @@ void UiTicker::Stop() {
     state_->stop = true;
   }
   state_->changed.notify_all();
-  // The thread never waits for the UI thread (it only queues), so this is safe
-  // from the UI thread and from inside the tick.
+  // The thread does not wait for a tick or for the queue to be run (it only
+  // queues, and wakes the loop), so this is safe from the UI thread and from
+  // inside the tick. See the header for the one place it is not.
   thread_.join();
   state_.reset();
 }
