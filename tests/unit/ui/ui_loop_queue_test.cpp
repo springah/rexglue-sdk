@@ -8,6 +8,7 @@
  */
 
 #include <atomic>
+#include <chrono>
 #include <functional>
 #include <string>
 #include <thread>
@@ -146,4 +147,96 @@ TEST_CASE("ui loop queue: a quit inside a turn runs everything that is left", "[
   CHECK_FALSE(context.CallInUIThreadDeferred([&ran] { ran += "x"; }));
   context.Turn();
   CHECK(ran == "abcA");
+}
+
+// A quit runs the queue to its end. A function that is queued again every time
+// it runs kept the quit in there for good, with the window already closing.
+TEST_CASE("ui loop queue: a quit ends although a function keeps queuing itself", "[ui]") {
+  LoopContext context;
+  int ran = 0;
+  int refused = 0;
+  std::function<void()> tick = [&] {
+    ++ran;
+    // The limit is for a quit that runs until the queue is empty: the test then
+    // fails by its count instead of never ending.
+    if (ran < 1000 && !context.CallInUIThreadDeferred(tick)) {
+      ++refused;
+    }
+  };
+  context.CallInUIThreadDeferred(tick);
+
+  context.QuitFromUIThread();
+  CHECK(ran < 100);
+  CHECK(refused == 1);
+  CHECK(context.HasQuitFromUIThread());
+  CHECK_FALSE(context.CallInUIThreadDeferred([] {}));
+}
+
+TEST_CASE("ui loop queue: a quit still runs what its functions queue", "[ui]") {
+  LoopContext context;
+  std::string ran;
+  bool all_taken = true;
+  std::function<void(int)> step = [&](int n) {
+    ran += static_cast<char>('a' + n);
+    if (n < 5) {
+      all_taken = context.CallInUIThreadDeferred([&step, n] { step(n + 1); }) && all_taken;
+    }
+  };
+  context.CallInUIThreadDeferred([&step] { step(0); });
+
+  context.QuitFromUIThread();
+  CHECK(ran == "abcdef");
+  CHECK(all_taken);
+}
+
+TEST_CASE("ui loop queue: the context ends although a function keeps queuing itself", "[ui]") {
+  int ran = 0;
+  {
+    LoopContext context;
+    std::function<void()> tick = [&] {
+      ++ran;
+      if (ran < 1000) {
+        context.CallInUIThreadDeferred(tick);
+      }
+    };
+    context.CallInUIThreadDeferred(tick);
+  }
+  CHECK(ran < 100);
+}
+
+// The shape of the fault as an app has it: another thread queues a tick
+// whenever none is queued, the tick gives that up at its start, and it takes
+// longer than the other thread waits.
+TEST_CASE("ui loop queue: a quit ends although another thread keeps queuing a tick", "[ui]") {
+  using namespace std::chrono_literals;
+  LoopContext context;
+  std::atomic<bool> queued{false};
+  std::atomic<bool> stop{false};
+  std::atomic<int> ticks{0};
+  const std::function<void()> tick = [&] {
+    queued = false;
+    ++ticks;
+    std::this_thread::sleep_for(3ms);
+  };
+  std::thread poster([&] {
+    // The limit is for a quit that never ends: the test then fails by its count.
+    while (!stop && ticks < 400) {
+      if (!queued.exchange(true) && !context.CallInUIThreadDeferred(tick)) {
+        break;
+      }
+      // No sleep: the next tick is to be queued well before the running one
+      // returns, whatever the system's shortest sleep is.
+      std::this_thread::yield();
+    }
+  });
+  while (context.wake_ups == 0) {
+    std::this_thread::sleep_for(1ms);
+  }
+
+  context.QuitFromUIThread();
+  const int ticks_at_quit = ticks;
+  stop = true;
+  poster.join();
+  CHECK(ticks_at_quit < 100);
+  CHECK_FALSE(context.CallInUIThreadDeferred([] {}));
 }

@@ -9,14 +9,26 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <cstddef>
 #include <utility>
 
 #include <rex/assert.h>
+#include <rex/logging.h>
 #include <rex/thread.h>
 #include <rex/ui/windowed_app_context.h>
 
 namespace rex {
 namespace ui {
+
+namespace {
+
+// How many times the final run of the pending functions takes a queue that was
+// filled again while it ran, before it refuses new ones. Far more than a
+// function that queues its follow-up at a quit needs; few enough that a caller
+// which never stops queuing holds the quit up for a moment only.
+constexpr size_t kFinalRefills = 16;
+
+}  // namespace
 
 WindowedAppContext::~WindowedAppContext() {
   // The UI thread is responsible for managing the lifetime of the context.
@@ -138,7 +150,33 @@ void WindowedAppContext::QuitFromUIThread() {
 void WindowedAppContext::ExecutePendingFunctionsFromUIThread(bool is_final) {
   assert_true(IsInUIThread());
   std::unique_lock<std::mutex> pending_functions_lock(pending_functions_mutex_);
+  // For the final run only. It goes round by round: a round is what was queued
+  // when it began. Functions queued during a round are still taken, as there is
+  // still the opportunity to call them (see below) - but not for good: a caller
+  // that queues a function each time the previous one has started, such as a
+  // frame tick that takes as long as the time between two ticks, would keep
+  // the quit in here forever, with the window already closing. After
+  // kFinalRefills rounds that each found the queue filled again, new functions
+  // are refused (CallInUIThreadDeferred returns false, nobody waits for one)
+  // and what is queued by then is run to the end.
+  size_t refills_left = kFinalRefills;
+  size_t left_in_round = pending_functions_.size();
   while (!pending_functions_.empty()) {
+    if (is_final && left_in_round == 0 && pending_functions_accepted_) {
+      if (refills_left == 0) {
+        pending_functions_accepted_ = false;
+        REXLOG_WARN(
+            "The queue of functions for the UI thread was filled again {} times while the app "
+            "was quitting: new ones are refused from here, {} still to run",
+            kFinalRefills, pending_functions_.size());
+      } else {
+        --refills_left;
+        left_in_round = pending_functions_.size();
+      }
+    }
+    if (left_in_round != 0) {
+      --left_in_round;
+    }
     // Removing the function from the queue before executing it, as the function
     // itself may call ExecutePendingFunctionsFromUIThread - if it's kept, the
     // inner loop will try to execute it again, resulting in potentially endless
@@ -152,9 +190,11 @@ void WindowedAppContext::ExecutePendingFunctionsFromUIThread(bool is_final) {
     // platform message loop), and in that case, without unlocking, no other
     // thread would be able to add new pending functions (which would result in
     // unintended waits for user input). This also allows using std::mutex
-    // instead of std::recursive_mutex.
+    // instead of std::recursive_mutex. The function is also ended unlocked:
+    // what it holds may queue a function when it is destroyed.
     pending_functions_lock.unlock();
     function();
+    function = nullptr;
     pending_functions_lock.lock();
   }
   if (is_final) {

@@ -94,9 +94,13 @@ class WindowedAppContext {
     return has_quit_;
   }
 
-  // Immediately disallows adding new pending UI functions, executes the already
-  // queued ones, and makes sure that the UI loop is aware that it was asked to
-  // stop running. This must not destroy the context or the app directly - the
+  // Executes the queued functions, then disallows adding new pending UI
+  // functions, and makes sure that the UI loop is aware that it was asked to
+  // stop running. Functions that are queued while the queued ones run are still
+  // executed, but only a limited number of times over: a caller that keeps
+  // queuing, such as a frame tick that is queued again each time it has
+  // started, is refused after that (CallInUIThreadDeferred returns false), so
+  // that the quit always ends. This must not destroy the context or the app directly - the
   // actual app shutdown will be initiated at some point outside the scope of
   // app's callbacks. May call virtual functions - invoke
   // ExecutePendingFunctionsFromUIThread(true) in the destructor instead, and
