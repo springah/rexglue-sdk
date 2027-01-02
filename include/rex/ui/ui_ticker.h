@@ -35,8 +35,8 @@ class WindowedAppContext;
 // The rule is each ticker's own: two tickers on one context, both slower than
 // their period, can still keep the queue from ever being empty.
 //
-// Start and Stop are to be called from one thread at a time, normally the UI
-// thread. The context must outlive the ticker, or Stop must have been called
+// Start, Stop and IsTicking are to be called from one thread at a time, normally
+// the UI thread. The context must outlive the ticker, or Stop must have been called
 // before the context is destroyed.
 class UiTicker {
  public:
@@ -45,11 +45,18 @@ class UiTicker {
   UiTicker(const UiTicker&) = delete;
   UiTicker& operator=(const UiTicker&) = delete;
 
-  // Begins to call `tick` on the context's UI thread: the first one at once,
-  // then no more often than every `period`, and never sooner than `rest` after
-  // the last tick returned. Returns false, and changes nothing, if the ticker
-  // was started and Stop has not been called since (also when the UI loop has
-  // quit meanwhile and no tick comes any more).
+  // Begins to call `tick` on the context's UI thread: the first one is asked for
+  // at once, the next no sooner than `period` after the last was asked for, nor
+  // than `rest` after it returned. Returns false, and changes nothing, if the
+  // ticker was started and Stop has not been called since (also when the UI loop
+  // has quit meanwhile and no tick comes any more). On a loop that has quit
+  // already it returns true, but no tick comes and IsTicking soon says so.
+  //
+  // Stop and then Start from inside the tick works, with one exception to the
+  // rule above: the new run does not know of the tick that is still running and
+  // asks for its first one meanwhile. That one tick stands in the queue when the
+  // running one returns, and if the running one goes on to flush the queue, or
+  // runs a message loop of its own, it is called from in there.
   bool Start(WindowedAppContext& context, std::function<void()> tick,
              std::chrono::milliseconds period = std::chrono::milliseconds(16),
              std::chrono::milliseconds rest = std::chrono::milliseconds(4));
@@ -60,8 +67,9 @@ class UiTicker {
   // just then, and Stop waits for that thread.
   // - From the UI thread: no tick is called after this returns, not even one
   //   that was asked for already.
-  // - From another thread: no new tick begins, but one that is running on the
-  //   UI thread at that moment runs to its end, possibly after this returns.
+  // - From another thread: a tick that is running on the UI thread at that
+  //   moment, or just about to, runs to its end, possibly after this returns
+  //   (so what it uses must not be destroyed yet); no other one is called.
   // The function given to Start is kept until the tick that was asked for, if
   // there was one, has left the UI thread's queue.
   void Stop();
