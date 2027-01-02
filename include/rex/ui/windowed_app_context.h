@@ -56,7 +56,9 @@ class WindowedAppContext {
   // possible.)
   // Returning true if the function has been enqueued (it will be called at some
   // point, at worst, before exiting the loop) or called immediately, false if
-  // it was dropped (if calling after exiting the loop).
+  // it was dropped (if calling after the loop was quit, or while it is being
+  // quit and the queue has been filled again too often - see
+  // QuitFromUIThread).
   // It's okay to enqueue functions from queued functions already being
   // executed. As execution may be happening during the destruction of the
   // context as well, in this case, CallInUIThreadDeferred must make sure it
@@ -102,9 +104,10 @@ class WindowedAppContext {
   // started, is refused after that (CallInUIThreadDeferred returns false), so
   // that such a caller cannot keep the quit from ending. (A queued function
   // that never returns still can, and so can one that itself calls
-  // ExecutePendingFunctionsFromUIThread while such a caller keeps queuing.) This must not destroy
-  // the context or the app directly - the actual app shutdown will be initiated at some point
-  // outside the scope of app's callbacks. May call virtual functions - invoke
+  // ExecutePendingFunctionsFromUIThread while such a caller keeps queuing.)
+  // This must not destroy the context or the app directly - the actual app
+  // shutdown will be initiated at some point outside the scope of app's
+  // callbacks. May call virtual functions - invoke
   // ExecutePendingFunctionsFromUIThread(true) in the destructor instead, and
   // use the platform-specific destructor to invoke the needed
   // PlatformQuitFromUIThread logic (it should be safe, in case of destruction,
@@ -161,12 +164,14 @@ class WindowedAppContext {
   // (NotifyUILoopOfPendingFunctions): runs the functions that are in the queue
   // at the time of the call, then returns, so that the loop gets back to the
   // window's events. A function that is queued meanwhile - by one of those, or
-  // by another thread - waits for its own turn of the loop: every
-  // CallInUIThreadDeferred asks for one. Were the loop to run until the queue
-  // is empty instead, a caller that queues a function each time the previous
-  // one has started (a frame tick, say, that takes as long as the time between
-  // two ticks) would keep the loop in here for good: the window would stop
-  // answering, and the notifications would pile up unread.
+  // by another thread - waits for a later turn of the loop: every
+  // CallInUIThreadDeferred makes sure that one is asked for. (The turn counts
+  // functions: if one of them runs the queue itself, a function queued after
+  // that may still come within the count and run in this turn.) Were the loop
+  // to run until the queue is empty instead, a caller that queues a function
+  // each time the previous one has started (a frame tick, say, that takes as
+  // long as the time between two ticks) would keep the loop in here for good:
+  // the window would stop answering.
   void ExecuteQueuedFunctionsFromUILoop();
 
   std::thread::id ui_thread_id_;
@@ -189,9 +194,9 @@ class WindowedAppContext {
   std::mutex pending_functions_mutex_;
   std::deque<std::function<void()>> pending_functions_;
   // Protected by pending_functions_mutex_, writable by the UI thread, readable
-  // by any thread. Must be set to false before exiting the main platform loop,
-  // but before that, all pending functions must be executed no matter what, as
-  // they may need to signal fences currently being awaited (like the
+  // by any thread. Must be set to false before exiting the main platform loop.
+  // Whatever was accepted before that must be executed no matter what, as it
+  // may need to signal fences currently being awaited (like the
   // CallInUIThreadSynchronous fence).
   bool pending_functions_accepted_ = true;
 };

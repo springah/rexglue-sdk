@@ -150,7 +150,7 @@ TEST_CASE("ui loop queue: a quit inside a turn runs everything that is left", "[
 }
 
 // A quit runs the queue to its end. A function that is queued again every time
-// it runs kept the quit in there for good, with the window already closing.
+// it runs kept the quit in there for good.
 TEST_CASE("ui loop queue: a quit ends although a function keeps queuing itself", "[ui]") {
   LoopContext context;
   int ran = 0;

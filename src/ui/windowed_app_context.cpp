@@ -155,10 +155,10 @@ void WindowedAppContext::ExecutePendingFunctionsFromUIThread(bool is_final) {
   // still the opportunity to call them (see below) - but not for good: a caller
   // that queues a function each time the previous one has started, such as a
   // frame tick that takes as long as the time between two ticks, would keep
-  // the quit in here forever, with the window already closing. After
-  // kFinalRefills rounds that each found the queue filled again, new functions
-  // are refused (CallInUIThreadDeferred returns false, nobody waits for one)
-  // and what is queued by then is run to the end.
+  // the quit in here forever. The queue may be found filled again
+  // kFinalRefills times; the next time, new functions are refused
+  // (CallInUIThreadDeferred returns false, nobody waits for one) and what is
+  // queued by then is run to the end.
   size_t refills_left = kFinalRefills;
   size_t left_in_round = pending_functions_.size();
   while (!pending_functions_.empty()) {
@@ -170,8 +170,8 @@ void WindowedAppContext::ExecutePendingFunctionsFromUIThread(bool is_final) {
         // to queue a function, or to run the queued ones.
         pending_functions_lock.unlock();
         REXLOG_WARN(
-            "The queue of functions for the UI thread was filled again {} times while the app "
-            "was quitting: new ones are refused from here, {} still to run",
+            "The queue of functions for the UI thread was filled again more than {} times while "
+            "the app was quitting: new ones are refused from here, {} still to run",
             kFinalRefills, still_to_run);
         pending_functions_lock.lock();
         if (pending_functions_.empty()) {
@@ -225,8 +225,8 @@ void WindowedAppContext::ExecutePendingFunctionsFromUIThread(bool is_final) {
 void WindowedAppContext::ExecuteQueuedFunctionsFromUILoop() {
   assert_true(IsInUIThread());
   std::unique_lock<std::mutex> pending_functions_lock(pending_functions_mutex_);
-  // As many as are queued now, and no more: what is queued while these run has
-  // asked for a turn of the loop of its own. The count is taken once, not the
+  // As many as are queued now, and no more: for what is queued while these run
+  // another turn of the loop has been asked for. The count is taken once, not the
   // queue itself, so that a function which runs pending functions itself (a
   // dialog with its own message loop, a quit) still finds the rest of them; it
   // may then have taken some of these, hence the check for an empty queue.
